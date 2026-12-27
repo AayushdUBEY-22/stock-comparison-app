@@ -72,7 +72,7 @@ export function buildApp(store: Store) {
   /* health */
   app.get("/healthz", async () => ({ ok: true, store: store.kind }));
   app.get("/readyz", async (_req, reply) => {
-    try { await store.getComparison("__healthcheck__"); return { ok: true }; }
+    try { await store.getComparison("00000000-0000-0000-0000-000000000000"); return { ok: true }; }
     catch { return reply.code(503).send(err("not_ready", "store unavailable")); }
   });
 
