@@ -1,5 +1,5 @@
 # Multi-stage: build all workspaces, run API (serves API only; web is static).
-FROM node:22-alpine AS build
+FROM node:24-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json* ./
 COPY apps/web/package.json apps/web/package.json
@@ -12,7 +12,7 @@ COPY apps ./apps
 COPY packages ./packages
 RUN npm run build && npm prune --omit=dev
 
-FROM node:22-alpine AS runtime
+FROM node:24-alpine AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 COPY --from=build /app/node_modules ./node_modules
