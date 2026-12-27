@@ -1,0 +1,26 @@
+{
+  "description": "Standalone stock comparison app: Indian + international live quotes, trend scoring, paper trading, alerts, Trend Coach. No proprietary runtime dependency.",
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "name": "stock-comparison-app",
+  "private": true,
+  "scripts": {
+    "build": "npm run build -w @sca/domain && npm run build -w @sca/db && npm run build -w @sca/api && npm run build -w @sca/web",
+    "dev:api": "npm run dev -w @sca/api",
+    "dev:web": "npm run dev -w @sca/web",
+    "start": "npm run start -w @sca/api",
+    "test": "npm run build -w @sca/domain && npm run build -w @sca/db && vitest run",
+    "typecheck": "npm run build -w @sca/domain && npm run build -w @sca/db && npm run typecheck --workspaces --if-present"
+  },
+  "version": "0.2.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ]
+}
