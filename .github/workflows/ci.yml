@@ -18,14 +18,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-          # No npm cache / npm ci yet: package-lock.json is not committed
-          # to this repository (verified 2026-12-28). Once the lockfile is
-          # committed, switch to `npm ci` and enable `cache: npm`.
-      - run: npm install --no-audit --no-fund
+          cache: npm
+      - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
@@ -53,11 +51,12 @@ jobs:
       API_PORT: "18080"
       WEB_PORT: "15173"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - run: npm install --no-audit --no-fund && npm run build
+          cache: npm
+      - run: npm ci --no-audit --no-fund && npm run build
       - name: Docker Compose up + health/readiness smoke test
         run: |
           docker compose up -d --build postgres api worker web
