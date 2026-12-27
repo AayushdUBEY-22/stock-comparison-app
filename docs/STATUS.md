@@ -64,3 +64,5 @@ Last updated: 2026-12-28 IST
 - No purchases, costs, visibility changes, DNS, or production deployment without approval
 - Existing-data migrations require approved migration + rollback plan
 - Original Muse app and database remain untouched until cutover approval
+
+- Phase 4 CI security closure: scan:secrets + audit:security added as CI build-test steps (owner commits ci.yml; integration lacks workflows scope). Secret scan clean locally; npm audit runs in GitHub CI only.

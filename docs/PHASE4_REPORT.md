@@ -67,3 +67,8 @@ Compose initdb only runs on fresh volumes — existing volumes need manual apply
   (documented semantics; partial completion possible, duplicates safe).
 - Actual PostgreSQL load (Phase 3) and 0002 application await a target DB.
 - Alpha Vantage key in original Muse DB: rotate/re-enter (never imported).
+
+## CI security closure (2026-12-28)
+- `scan:secrets` verified locally: clean (45 files). `audit:security` (npm audit --audit-level=high) cannot run in the Muse sandbox (registry policy blocks the audit endpoint); it runs in GitHub CI where the registry is reachable.
+- Both scripts added as failing steps in the CI `build-test` job (after build, before the proprietary-runtime check). The workflow file itself must be committed by the repository owner: the Muse GitHub integration has no workflows scope (verified 403 earlier).
+- Local verification: typecheck pass, 57/57 tests pass, build pass. Docker smoke runs in CI (no Docker in the Muse VM).
