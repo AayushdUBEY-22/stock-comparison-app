@@ -2,14 +2,14 @@ services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_DB: stock_comparison
-      POSTGRES_USER: sca
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sca_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-stock_comparison}
+      POSTGRES_USER: ${POSTGRES_USER:-sca}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sca-dev-only-change-me}
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./packages/db/migrations:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U sca -d stock_comparison"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sca} -d ${POSTGRES_DB:-stock_comparison}"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -19,7 +19,7 @@ services:
     environment:
       NODE_ENV: ${NODE_ENV:-production}
       PORT: "8080"
-      DATABASE_URL: postgres://sca:${POSTGRES_PASSWORD:-sca_dev_password}@postgres:5432/stock_comparison
+      DATABASE_URL: postgres://${POSTGRES_USER:-sca}:${POSTGRES_PASSWORD:-sca-dev-only-change-me}@postgres:5432/${POSTGRES_DB:-stock_comparison}
       OWNER_EMAIL: ${OWNER_EMAIL:-owner@example.com}
       OWNER_PASSWORD: ${OWNER_PASSWORD:-change-me-please}
       OWNER_NAME: ${OWNER_NAME:-Owner}
@@ -38,7 +38,7 @@ services:
     command: ["node", "apps/api/dist/worker.js"]
     environment:
       NODE_ENV: ${NODE_ENV:-production}
-      DATABASE_URL: postgres://sca:${POSTGRES_PASSWORD:-sca_dev_password}@postgres:5432/stock_comparison
+      DATABASE_URL: postgres://${POSTGRES_USER:-sca}:${POSTGRES_PASSWORD:-sca-dev-only-change-me}@postgres:5432/${POSTGRES_DB:-stock_comparison}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
     depends_on:
       postgres:
