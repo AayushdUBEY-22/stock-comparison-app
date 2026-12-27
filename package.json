@@ -1,12 +1,12 @@
 {
   "description": "Standalone stock comparison app: Indian + international live quotes, trend scoring, paper trading, alerts, Trend Coach. No proprietary runtime dependency.",
   "devDependencies": {
-    "@types/node": "^22.0.0",
+    "@types/node": "^24.0.0",
     "typescript": "^5.7.0",
     "vitest": "^3.0.0"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=24"
   },
   "name": "stock-comparison-app",
   "private": true,
