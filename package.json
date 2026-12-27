@@ -16,7 +16,9 @@
     "dev:web": "npm run dev -w @sca/web",
     "start": "npm run start -w @sca/api",
     "test": "npm run build -w @sca/domain && npm run build -w @sca/db && vitest run",
-    "typecheck": "npm run build -w @sca/domain && npm run build -w @sca/db && npm run typecheck --workspaces --if-present"
+    "typecheck": "npm run build -w @sca/domain && npm run build -w @sca/db && npm run typecheck --workspaces --if-present",
+    "audit:security": "npm audit --audit-level=high",
+    "scan:secrets": "node scripts/scan-secrets.mjs"
   },
   "version": "0.2.0",
   "workspaces": [

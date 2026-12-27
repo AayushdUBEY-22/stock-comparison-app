@@ -68,6 +68,7 @@ if (isMain) {
   console.log(JSON.stringify({ msg: "outbox worker started", store: store.kind, intervalMs }));
   const tick = async () => {
     try {
+      await store.purgeSecurityData().catch(() => undefined);
       const r = await processOutboxOnce(store);
       if (r.processed || r.failed) console.log(JSON.stringify({ msg: "outbox tick", ...r }));
     } catch (err) {

@@ -5,48 +5,109 @@ import {
   basketPlan, coachNudges, holdingPnl, marketOf, rsi, sipProjection,
   bollinger, ema, macd, sma,
 } from "@sca/domain";
-import type { Store, User } from "./store.js";
+import { IdempotencyConflictError, SESSION_ABSOLUTE_MS, type Store, type User } from "./store.js";
 import { CATALOG, getQuote, searchStocks, type ProviderKeys } from "./market.js";
 import {
   decryptSecret, encryptSecret, hashPassword, hashToken, maskKey,
-  newSessionToken, verifyPassword,
+  newSessionToken, passwordNeedsRehash, timingSafeStringEqual,
+  verifyDummyPassword, verifyPassword,
 } from "./crypto.js";
+import { createHash } from "node:crypto";
 import { evaluateAlerts } from "./worker.js";
 
 const symbolSchema = z.string().regex(/^[A-Za-z0-9.\-^=&]{1,20}$/).transform((s) => s.toUpperCase());
 const SESSION_COOKIE = "sca_session";
+const CSRF_COOKIE = "sca_csrf";
+const isProd = () => process.env.NODE_ENV === "production";
+const cookieSecure = () => isProd() || process.env.COOKIE_SECURE === "true";
+const sessionCookieName = () => (isProd() ? `__Host-${SESSION_COOKIE}` : SESSION_COOKIE);
 
 declare module "fastify" {
-  interface FastifyRequest { user?: User; }
+  interface FastifyRequest { user?: User; sessionId?: string; }
 }
 
 export function buildApp(store: Store) {
-  const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? "info" } });
+  const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? "info" }, bodyLimit: 64 * 1024 });
   void app.register(cookie);
 
-  // Simple per-IP rate limit (Phase 4 hardening: move to Redis/shared store).
-  const hits = new Map<string, { n: number; reset: number }>();
+  const err = (code: string, message: string) => ({ error: { code, message } });
+
+  // Security headers + CORS allowlist (same-origin default: no CORS headers).
+  const corsOrigins = (process.env.CORS_ORIGINS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   app.addHook("onRequest", async (req, reply) => {
-    const key = req.ip;
-    const now = Date.now();
-    const h = hits.get(key);
-    if (!h || h.reset < now) hits.set(key, { n: 1, reset: now + 60_000 });
-    else if (++h.n > 300) return reply.code(429).send(err("rate_limited", "Too many requests"));
+    reply.header("x-content-type-options", "nosniff");
+    reply.header("x-frame-options", "DENY");
+    reply.header("referrer-policy", "no-referrer");
+    reply.header("content-security-policy", "default-src 'self'; frame-ancestors 'none'");
+    if (isProd()) reply.header("strict-transport-security", "max-age=31536000; includeSubDomains");
+    if (req.url.startsWith("/api/")) reply.header("cache-control", "no-store");
+    const origin = req.headers.origin;
+    if (origin && corsOrigins.includes(origin)) {
+      reply.header("access-control-allow-origin", origin);
+      reply.header("access-control-allow-credentials", "true");
+      reply.header("vary", "Origin");
+      if (req.method === "OPTIONS") {
+        reply.header("access-control-allow-methods", "GET,POST,PUT,DELETE,OPTIONS");
+        reply.header("access-control-allow-headers", "content-type,x-csrf-token");
+        return reply.code(204).send();
+      }
+    }
   });
 
-  const err = (code: string, message: string) => ({ error: { code, message } });
+  // Rate limiting by class — PostgreSQL-backed counters via store
+  // (in-memory fallback for local/test). Fail-closed for auth class.
+  async function rateLimit(req: FastifyRequest, reply: FastifyReply, cls: string, limit: number, windowSec: number, subject: string) {
+    try {
+      const { count, retryAfterSeconds } = await store.rateLimitHit(`${cls}:${subject}`, windowSec);
+      if (count > limit) {
+        reply.header("retry-after", String(retryAfterSeconds));
+        await reply.code(429).send(err("rate_limited", "Too many requests"));
+        return false;
+      }
+      return true;
+    } catch {
+      if (cls === "auth") { await reply.code(503).send(err("unavailable", "rate limiter unavailable")); return false; }
+      req.log.warn({ cls }, "rate limiter error; failing open for non-auth class");
+      return true;
+    }
+  }
+  const auditCtx = (req: FastifyRequest) => ({
+    ip: req.ip,
+    userAgentHash: createHash("sha256").update(String(req.headers["user-agent"] ?? "")).digest("hex").slice(0, 16),
+  });
+
   app.setErrorHandler((e, _req, reply) => {
     if (e instanceof z.ZodError) return reply.code(400).send(err("validation", e.issues[0]?.message ?? "invalid input"));
+    if (e instanceof IdempotencyConflictError) return reply.code(409).send(err("idempotency_conflict", e.message));
+    if ((e as { statusCode?: number }).statusCode === 413) return reply.code(413).send(err("too_large", "request body too large"));
     const msg = e instanceof Error ? e.message : "internal error";
     const known = /insufficient|limit|already registered|no data|no price|provider HTTP/.test(msg);
     return reply.code(known ? 400 : 500).send(err(known ? "bad_request" : "internal", known ? msg : "internal error"));
   });
 
   async function requireUser(req: FastifyRequest, reply: FastifyReply) {
-    const token = req.cookies[SESSION_COOKIE];
-    const user = token ? await store.getUserBySession(hashToken(token)) : null;
-    if (!user) { await reply.code(401).send(err("unauthorized", "Login required")); return null; }
-    req.user = user;
+    const token = req.cookies[sessionCookieName()] ?? req.cookies[SESSION_COOKIE];
+    const session = token ? await store.getSession(hashToken(token)) : null;
+    const user = session ? await store.getUserBySession(hashToken(token!)) : null;
+    if (!user || !session) { await reply.code(401).send(err("unauthorized", "Login required")); return null; }
+    req.user = user; req.sessionId = session.id;
+    // CSRF: synchronizer token required on state-changing cookie requests.
+    if (!["GET", "HEAD", "OPTIONS"].includes(req.method)) {
+      const origin = req.headers.origin;
+      if (origin && corsOrigins.length && !corsOrigins.includes(origin) && !origin.includes(req.headers.host ?? "\0")) {
+        await reply.code(403).send(err("csrf", "origin not allowed")); return null;
+      }
+      const presented = String(req.headers["x-csrf-token"] ?? "");
+      if (!session.csrfTokenHash || !presented || !timingSafeStringEqual(hashToken(presented), session.csrfTokenHash)) {
+        await reply.code(403).send(err("csrf", "missing or invalid CSRF token")); return null;
+      }
+    }
+    // Endpoint-class rate limits (per user).
+    const url = req.url;
+    const cls = /\/portfolio\/(orders|basket)/.test(url) ? ["orders", 30, 60]
+      : /\/(catalog|search|stocks\/|comparison|coach)/.test(url) && req.method === "GET" ? ["market", 60, 60]
+      : ["api", 300, 60];
+    if (!(await rateLimit(req, reply, cls[0] as string, cls[1] as number, cls[2] as number, user.id))) return null;
     return user;
   }
   function requireRole(user: User, reply: FastifyReply, roles: string[]) {
@@ -78,44 +139,119 @@ export function buildApp(store: Store) {
 
   /* auth */
   const authBody = z.object({
-    email: z.string().email().max(200), password: z.string().min(8).max(200),
+    email: z.string().email().max(200), password: z.string().min(12).max(128),
     name: z.string().min(1).max(100).optional(),
-  });
-  async function startSession(reply: FastifyReply, user: User) {
+  }).strict();
+  async function startSession(req: FastifyRequest, reply: FastifyReply, user: User) {
+    // Rotation: any pre-login session presented is revoked.
+    const old = req.cookies[sessionCookieName()] ?? req.cookies[SESSION_COOKIE];
+    if (old) await store.deleteSession(hashToken(old)).catch(() => undefined);
     const token = newSessionToken();
-    await store.createSession(user.id, hashToken(token), new Date(Date.now() + 30 * 24 * 3600_000));
+    const csrf = newSessionToken();
+    await store.createSession(user.id, hashToken(token), new Date(Date.now() + SESSION_ABSOLUTE_MS), hashToken(csrf));
     await store.ensureSeed(user.id);
-    reply.setCookie(SESSION_COOKIE, token, {
+    reply.setCookie(sessionCookieName(), token, {
       httpOnly: true, sameSite: "lax", path: "/",
-      secure: process.env.NODE_ENV === "production", maxAge: 30 * 24 * 3600,
+      secure: cookieSecure(), maxAge: SESSION_ABSOLUTE_MS / 1000,
     });
-    return { user: { id: user.id, email: user.email, name: user.name, role: user.role } };
+    reply.setCookie(CSRF_COOKIE, csrf, {
+      httpOnly: false, sameSite: "lax", path: "/",
+      secure: cookieSecure(), maxAge: SESSION_ABSOLUTE_MS / 1000,
+    });
+    return { user: { id: user.id, email: user.email, name: user.name, role: user.role }, csrfToken: csrf };
   }
+  const registrationMode = () => process.env.REGISTRATION_MODE ?? (isProd() ? "closed" : "open");
   app.post("/api/v1/auth/register", async (req, reply) => {
     const body = authBody.parse(req.body);
-    const user = await store.createUser(body.email.toLowerCase(), body.name ?? body.email, hashPassword(body.password), "user");
-    await store.audit(user.id, "auth.register", {});
-    return startSession(reply, user);
+    if (!(await rateLimit(req, reply, "auth", 10, 900, `${req.ip}:${body.email.toLowerCase()}`))) return;
+    if (registrationMode() !== "open") return reply.code(403).send(err("forbidden", "registration is closed"));
+    let user: User;
+    try {
+      user = await store.createUser(body.email.toLowerCase(), body.name ?? body.email, hashPassword(body.password), "user");
+    } catch {
+      // Generic error: no account-enumeration signal.
+      return reply.code(400).send(err("bad_request", "registration failed"));
+    }
+    await store.audit(user.id, "auth.register", auditCtx(req));
+    return startSession(req, reply, user);
   });
   app.post("/api/v1/auth/login", async (req, reply) => {
     const body = authBody.parse(req.body);
+    if (!(await rateLimit(req, reply, "auth", 10, 900, `${req.ip}:${body.email.toLowerCase()}`))) return;
     const user = await store.getUserByEmail(body.email.toLowerCase());
+    if (!user) verifyDummyPassword(body.password);
     if (!user || !verifyPassword(body.password, user.passwordHash)) {
+      await store.audit(user?.id ?? null, "auth.login_failed", auditCtx(req));
       return reply.code(401).send(err("unauthorized", "Invalid email or password"));
     }
-    await store.audit(user.id, "auth.login", {});
-    return startSession(reply, user);
+    if (passwordNeedsRehash(user.passwordHash)) {
+      await store.updatePasswordHash(user.id, hashPassword(body.password)).catch(() => undefined);
+    }
+    await store.audit(user.id, "auth.login", auditCtx(req));
+    return startSession(req, reply, user);
   });
   app.post("/api/v1/auth/logout", async (req, reply) => {
-    const token = req.cookies[SESSION_COOKIE];
+    const token = req.cookies[sessionCookieName()] ?? req.cookies[SESSION_COOKIE];
+    const session = token ? await store.getSession(hashToken(token)) : null;
     if (token) await store.deleteSession(hashToken(token));
-    reply.clearCookie(SESSION_COOKIE, { path: "/" });
+    if (session) await store.audit(session.userId, "auth.logout", auditCtx(req));
+    reply.clearCookie(sessionCookieName(), { path: "/", httpOnly: true, sameSite: "lax", secure: cookieSecure() });
+    reply.clearCookie(CSRF_COOKIE, { path: "/", sameSite: "lax", secure: cookieSecure() });
     return { ok: true };
+  });
+  app.post("/api/v1/auth/logout-all", async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const n = await store.deleteAllSessions(user.id);
+    await store.audit(user.id, "auth.logout_all", { ...auditCtx(req), count: n });
+    reply.clearCookie(sessionCookieName(), { path: "/", httpOnly: true, sameSite: "lax", secure: cookieSecure() });
+    reply.clearCookie(CSRF_COOKIE, { path: "/", sameSite: "lax", secure: cookieSecure() });
+    return { ok: true, revoked: n };
+  });
+  app.get("/api/v1/auth/sessions", async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const sessions = await store.listSessions(user.id);
+    return { sessions: sessions.map(({ csrfTokenHash: _c, userId: _u, ...s }) => ({ ...s, current: s.id === req.sessionId })) };
+  });
+  app.delete("/api/v1/auth/sessions/:id", async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const ok = await store.deleteSessionById(user.id, (req.params as { id: string }).id);
+    return ok ? { ok: true } : reply.code(404).send(err("not_found", "session not found"));
   });
   app.get("/api/v1/auth/me", async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     return { user: { id: user.id, email: user.email, name: user.name, role: user.role } };
+  });
+  /* Password reset: CLI-assisted issuance (operator), token redemption here.
+     Generic responses; single-use hashed tokens; sessions revoked on reset. */
+  app.post("/api/v1/auth/password-reset/request", async (req, reply) => {
+    const { email } = z.object({ email: z.string().email().max(200) }).strict().parse(req.body);
+    if (!(await rateLimit(req, reply, "auth", 10, 900, `${req.ip}:${email.toLowerCase()}`))) return;
+    return { ok: true, message: "If the account exists, reset instructions will be provided by the operator." };
+  });
+  app.post("/api/v1/auth/password-reset/redeem", async (req, reply) => {
+    const body = z.object({ token: z.string().min(20).max(200), password: z.string().min(12).max(128) }).strict().parse(req.body);
+    if (!(await rateLimit(req, reply, "auth", 10, 900, req.ip))) return;
+    const userId = await store.consumePasswordReset(hashToken(body.token), hashPassword(body.password));
+    if (!userId) return reply.code(400).send(err("bad_request", "invalid or expired reset token"));
+    await store.audit(userId, "auth.password_reset", auditCtx(req));
+    return { ok: true };
+  });
+  /* Admin: role management (owner only), audited, sessions revoked. */
+  app.put("/api/v1/admin/users/:id/role", async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user || !requireRole(user, reply, ["owner"])) return;
+    const { role } = z.object({ role: z.enum(["owner", "admin", "user"]) }).strict().parse(req.body);
+    const targetId = (req.params as { id: string }).id;
+    if (targetId === user.id) return reply.code(400).send(err("bad_request", "cannot change own role"));
+    const ok = await store.setUserRole(targetId, role);
+    if (!ok) return reply.code(404).send(err("not_found", "user not found"));
+    await store.deleteAllSessions(targetId);
+    await store.audit(user.id, "role.changed", { ...auditCtx(req), toRole: role });
+    return { ok: true };
   });
 
   /* catalog + search (authenticated; prices labelled with source/asOf) */
@@ -176,7 +312,7 @@ export function buildApp(store: Store) {
   app.post("/api/v1/comparison", async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const { symbol } = z.object({ symbol: symbolSchema }).parse(req.body);
+    const { symbol } = z.object({ symbol: symbolSchema }).strict().parse(req.body);
     await getQuote(symbol, await providerKeys(user.id), "1mo"); // verify it prices; never add fake tickers
     await store.addComparison(user.id, symbol);
     return comparisonPayload(user.id);
@@ -224,7 +360,7 @@ export function buildApp(store: Store) {
   app.post("/api/v1/watchlists", async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const { name } = z.object({ name: z.string().min(1).max(60) }).parse(req.body);
+    const { name } = z.object({ name: z.string().min(1).max(60) }).strict().parse(req.body);
     return { watchlist: await store.createWatchlist(user.id, name) };
   });
   app.delete("/api/v1/watchlists/:id", async (req, reply) => {
@@ -236,7 +372,7 @@ export function buildApp(store: Store) {
   app.post("/api/v1/watchlists/:id/items", async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const { symbol } = z.object({ symbol: symbolSchema }).parse(req.body);
+    const { symbol } = z.object({ symbol: symbolSchema }).strict().parse(req.body);
     await getQuote(symbol, await providerKeys(user.id), "1mo");
     const ok = await store.addWatchlistItem(user.id, (req.params as { id: string }).id, symbol);
     return ok ? { ok: true } : reply.code(404).send(err("not_found", "watchlist not found"));
@@ -280,7 +416,6 @@ export function buildApp(store: Store) {
     if (body.symbol.startsWith("^")) return reply.code(400).send(err("bad_request", "indices cannot be paper-traded"));
     const q = await getQuote(body.symbol, await providerKeys(user.id), "1mo");
     const { order, duplicate } = await store.placeOrder(user.id, { ...body, price: q.price });
-    await store.audit(user.id, "paper.order", { symbol: body.symbol, side: body.side, duplicate });
     return { simulated: true, order, duplicate, priceSource: q.source, priceAsOf: q.asOf };
   });
   app.post("/api/v1/portfolio/basket", async (req, reply) => {
@@ -303,13 +438,13 @@ export function buildApp(store: Store) {
       });
       orders.push({ order, duplicate });
     }
+    await store.audit(user.id, "paper.basket", { market, count: orders.length });
     return { simulated: true, orders };
   });
   app.post("/api/v1/portfolio/reset", async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     await store.resetPortfolio(user.id);
-    await store.audit(user.id, "paper.reset", {});
     return portfolioPayload(user.id);
   });
 
@@ -334,12 +469,14 @@ export function buildApp(store: Store) {
       symbol: body.symbol, condition: body.condition, targetPrice: body.targetPrice,
       paperOrderQty: body.paperOrderQty ?? null, paperOrderSide: body.paperOrderSide ?? null,
     });
+    await store.audit(user.id, "alert.create", { symbol: body.symbol });
     return { alert };
   });
   app.delete("/api/v1/alerts/:id", async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     const ok = await store.deleteAlert(user.id, (req.params as { id: string }).id);
+    if (ok) await store.audit(user.id, "alert.delete", {});
     return ok ? { ok: true } : reply.code(404).send(err("not_found", "alert not found"));
   });
 
@@ -415,7 +552,7 @@ export function buildApp(store: Store) {
       next.alphaVantageKeyEncrypted = body.alphaVantageApiKey ? encryptSecret(body.alphaVantageApiKey) : null;
     }
     await store.saveSettings(user.id, next);
-    await store.audit(user.id, "settings.data-source", { mode: body.mode });
+    await store.audit(user.id, "settings.data-source", { ...auditCtx(req), mode: body.mode });
     return { ok: true, mode: body.mode };
   });
 

@@ -31,10 +31,32 @@ export interface Portfolio {
   holdings: Holding[];
   orders: Order[];
 }
+export interface SessionInfo {
+  id: string; userId: string; csrfTokenHash: string | null;
+  createdAt: string; expiresAt: string; lastSeenAt: string;
+}
+export interface AuditEvent { userId: string | null; action: string; detail: Record<string, unknown>; createdAt: string; }
+export const SESSION_IDLE_MS = 7 * 24 * 3600_000;
+export const SESSION_ABSOLUTE_MS = 30 * 24 * 3600_000;
+export const MAX_SESSIONS_PER_USER = 10;
+/** Audit metadata allowlist — secrets can never reach audit_log/logs. */
+const AUDIT_ALLOWLIST = new Set(["symbol","side","duplicate","mode","market","quantity","currency","count","reason","role","fromRole","toRole","alertId","ip","userAgentHash","class"]);
+export function sanitizeAuditDetail(detail: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(detail)) {
+    if (!AUDIT_ALLOWLIST.has(k)) continue;
+    if (typeof v === "string" && /(password|token|secret|api[_-]?key)/i.test(v)) continue;
+    out[k] = typeof v === "string" ? v.slice(0, 200) : v;
+  }
+  return out;
+}
 export interface ProviderSettings {
   mode: string; finnhubKeyEncrypted: string | null; alphaVantageKeyEncrypted: string | null;
 }
 
+export class IdempotencyConflictError extends Error {
+  constructor() { super("idempotency key reused with different payload"); }
+}
 export const VIRTUAL_FUNDS: Record<string, number> = { INR: 1_000_000, USD: 100_000 };
 export const DEFAULT_COMPARISON = ["RELIANCE.NS", "TCS.NS", "INFY.NS", "HDFCBANK.NS"];
 
@@ -42,9 +64,24 @@ export interface Store {
   kind: "memory" | "postgres";
   createUser(email: string, name: string, passwordHash: string, role: Role): Promise<User>;
   getUserByEmail(email: string): Promise<User | null>;
-  createSession(userId: string, tokenHash: string, expiresAt: Date): Promise<void>;
+  countUsers(): Promise<number>;
+  updatePasswordHash(userId: string, passwordHash: string): Promise<void>;
+  setUserRole(userId: string, role: Role): Promise<boolean>;
+  createSession(userId: string, tokenHash: string, expiresAt: Date, csrfTokenHash?: string): Promise<string>;
   getUserBySession(tokenHash: string): Promise<User | null>;
+  getSession(tokenHash: string): Promise<SessionInfo | null>;
+  listSessions(userId: string): Promise<SessionInfo[]>;
   deleteSession(tokenHash: string): Promise<void>;
+  deleteSessionById(userId: string, sessionId: string): Promise<boolean>;
+  deleteAllSessions(userId: string): Promise<number>;
+  /** Fixed-window counter. PG: atomic upsert. Returns post-increment count. */
+  rateLimitHit(key: string, windowSeconds: number): Promise<{ count: number; retryAfterSeconds: number }>;
+  createPasswordReset(userId: string, tokenHash: string, expiresAt: Date): Promise<void>;
+  /** Atomically consume token, set password, revoke all sessions. Returns userId or null. */
+  consumePasswordReset(tokenHash: string, newPasswordHash: string): Promise<string | null>;
+  listAudit(userId?: string): Promise<AuditEvent[]>;
+  /** Worker maintenance: expired sessions/resets/rate windows, audit >180d. */
+  purgeSecurityData(): Promise<void>;
   ensureSeed(userId: string): Promise<void>;
   getComparison(userId: string): Promise<string[]>;
   addComparison(userId: string, symbol: string): Promise<string[]>;
@@ -82,7 +119,10 @@ interface MemUserData {
 export class InMemoryStore implements Store {
   kind = "memory" as const;
   private users = new Map<string, User>();
-  private sessions = new Map<string, { userId: string; expiresAt: number }>();
+  private sessions = new Map<string, { id: string; userId: string; csrfTokenHash: string | null; createdAt: number; expiresAt: number; lastSeenAt: number }>();
+  private rateWindows = new Map<string, { windowStart: number; count: number }>();
+  private resets = new Map<string, { userId: string; expiresAt: number; used: boolean }>();
+  private auditLog: AuditEvent[] = [];
   private data = new Map<string, MemUserData>();
   private outbox: (OutboxEvent & { nextAttemptAt: number })[] = [];
   private chain: Promise<unknown> = Promise.resolve();
@@ -115,15 +155,82 @@ export class InMemoryStore implements Store {
   async getUserByEmail(email: string) {
     return [...this.users.values()].find((u) => u.email === email) ?? null;
   }
-  async createSession(userId: string, tokenHash: string, expiresAt: Date) {
-    this.sessions.set(tokenHash, { userId, expiresAt: expiresAt.getTime() });
+  async countUsers() { return this.users.size; }
+  async updatePasswordHash(userId: string, passwordHash: string) {
+    const u = this.users.get(userId); if (u) u.passwordHash = passwordHash;
+  }
+  async setUserRole(userId: string, role: Role) {
+    const u = this.users.get(userId); if (!u) return false; u.role = role; return true;
+  }
+  async createSession(userId: string, tokenHash: string, expiresAt: Date, csrfTokenHash?: string) {
+    const now = Date.now();
+    const mine = [...this.sessions.entries()].filter(([, s]) => s.userId === userId && s.expiresAt > now)
+      .sort((a, b) => a[1].createdAt - b[1].createdAt);
+    while (mine.length >= MAX_SESSIONS_PER_USER) this.sessions.delete(mine.shift()![0]);
+    const id = randomUUID();
+    this.sessions.set(tokenHash, { id, userId, csrfTokenHash: csrfTokenHash ?? null, createdAt: now, expiresAt: expiresAt.getTime(), lastSeenAt: now });
+    return id;
+  }
+  private liveSession(tokenHash: string) {
+    const s = this.sessions.get(tokenHash);
+    if (!s) return null;
+    const now = Date.now();
+    if (s.expiresAt <= now || now - s.lastSeenAt > SESSION_IDLE_MS) { this.sessions.delete(tokenHash); return null; }
+    if (now - s.lastSeenAt > 3600_000) s.lastSeenAt = now; // touch at most hourly
+    return s;
   }
   async getUserBySession(tokenHash: string) {
-    const s = this.sessions.get(tokenHash);
-    if (!s || s.expiresAt < Date.now()) return null;
-    return this.users.get(s.userId) ?? null;
+    const s = this.liveSession(tokenHash);
+    return s ? this.users.get(s.userId) ?? null : null;
+  }
+  async getSession(tokenHash: string): Promise<SessionInfo | null> {
+    const s = this.liveSession(tokenHash);
+    return s ? { id: s.id, userId: s.userId, csrfTokenHash: s.csrfTokenHash, createdAt: new Date(s.createdAt).toISOString(), expiresAt: new Date(s.expiresAt).toISOString(), lastSeenAt: new Date(s.lastSeenAt).toISOString() } : null;
+  }
+  async listSessions(userId: string): Promise<SessionInfo[]> {
+    return [...this.sessions.values()].filter((s) => s.userId === userId && s.expiresAt > Date.now())
+      .map((s) => ({ id: s.id, userId: s.userId, csrfTokenHash: s.csrfTokenHash, createdAt: new Date(s.createdAt).toISOString(), expiresAt: new Date(s.expiresAt).toISOString(), lastSeenAt: new Date(s.lastSeenAt).toISOString() }));
   }
   async deleteSession(tokenHash: string) { this.sessions.delete(tokenHash); }
+  async deleteSessionById(userId: string, sessionId: string) {
+    for (const [k, s] of this.sessions) if (s.id === sessionId && s.userId === userId) { this.sessions.delete(k); return true; }
+    return false;
+  }
+  async deleteAllSessions(userId: string) {
+    let n = 0;
+    for (const [k, s] of this.sessions) if (s.userId === userId) { this.sessions.delete(k); n++; }
+    return n;
+  }
+  async rateLimitHit(key: string, windowSeconds: number) {
+    const now = Date.now(); const wms = windowSeconds * 1000;
+    const windowStart = Math.floor(now / wms) * wms;
+    const id = `${key}:${windowStart}`;
+    const cur = this.rateWindows.get(id) ?? { windowStart, count: 0 };
+    cur.count += 1; this.rateWindows.set(id, cur);
+    return { count: cur.count, retryAfterSeconds: Math.max(1, Math.ceil((windowStart + wms - now) / 1000)) };
+  }
+  async createPasswordReset(userId: string, tokenHash: string, expiresAt: Date) {
+    for (const r of this.resets.values()) if (r.userId === userId) r.used = true;
+    this.resets.set(tokenHash, { userId, expiresAt: expiresAt.getTime(), used: false });
+  }
+  async consumePasswordReset(tokenHash: string, newPasswordHash: string) {
+    const r = this.resets.get(tokenHash);
+    if (!r || r.used || r.expiresAt <= Date.now()) return null;
+    r.used = true;
+    await this.updatePasswordHash(r.userId, newPasswordHash);
+    await this.deleteAllSessions(r.userId);
+    return r.userId;
+  }
+  async listAudit(userId?: string) {
+    return this.auditLog.filter((e) => !userId || e.userId === userId).map((e) => ({ ...e }));
+  }
+  async purgeSecurityData() {
+    const now = Date.now();
+    for (const [k, s] of this.sessions) if (s.expiresAt <= now || now - s.lastSeenAt > SESSION_IDLE_MS) this.sessions.delete(k);
+    for (const [k, r] of this.resets) if (r.expiresAt <= now) this.resets.delete(k);
+    for (const [k, w] of this.rateWindows) if (now - w.windowStart > 24 * 3600_000) this.rateWindows.delete(k);
+    this.auditLog = this.auditLog.filter((e) => now - Date.parse(e.createdAt) < 180 * 24 * 3600_000);
+  }
   async ensureSeed(userId: string) {
     const d = this.d(userId);
     if (!d.seeded) { d.comparison = [...DEFAULT_COMPARISON]; d.seeded = true; }
@@ -185,7 +292,10 @@ export class InMemoryStore implements Store {
     return this.mutex(() => {
       const d = this.d(userId);
       const existing = d.orders.find((x) => x.idempotencyKey === o.idempotencyKey);
-      if (existing) return { order: existing, duplicate: true };
+      if (existing) {
+        if (existing.symbol !== o.symbol || existing.side !== o.side || existing.quantity !== o.quantity) throw new IdempotencyConflictError();
+        return { order: existing, duplicate: true };
+      }
       const currency = currencyOf(o.symbol);
       const cost = o.quantity * o.price;
       if (o.side === "buy") {
@@ -201,6 +311,7 @@ export class InMemoryStore implements Store {
       }
       const order: Order = { id: randomUUID(), ...o, currency, createdAt: new Date().toISOString() };
       d.orders.push(order);
+      this.auditLog.push({ userId, action: "paper.order", detail: sanitizeAuditDetail({ symbol: o.symbol, side: o.side, quantity: o.quantity, currency }), createdAt: order.createdAt });
       return { order, duplicate: false };
     });
   }
@@ -208,6 +319,7 @@ export class InMemoryStore implements Store {
     return this.mutex(() => {
       const d = this.d(userId);
       d.wallets = { ...VIRTUAL_FUNDS }; d.holdings.clear(); d.orders = [];
+      this.auditLog.push({ userId, action: "paper.reset", detail: {}, createdAt: new Date().toISOString() });
     });
   }
   async listAlerts(userId: string) { return this.d(userId).alerts.map((a) => ({ ...a })); }
@@ -260,7 +372,9 @@ export class InMemoryStore implements Store {
   }
   async getSettings(userId: string) { return { ...this.d(userId).settings }; }
   async saveSettings(userId: string, s: ProviderSettings) { this.d(userId).settings = { ...s }; }
-  async audit() { /* in-memory: no-op */ }
+  async audit(userId: string | null, action: string, detail: Record<string, unknown>) {
+    this.auditLog.push({ userId, action, detail: sanitizeAuditDetail(detail), createdAt: new Date().toISOString() });
+  }
   async close() { /* nothing */ }
 }
 
@@ -285,18 +399,113 @@ export class PgStore implements Store {
     const u = r.rows[0];
     return u ? ({ id: u.id, email: u.email, name: u.name, passwordHash: u.password_hash, role: u.role } as User) : null;
   }
-  async createSession(userId: string, tokenHash: string, expiresAt: Date) {
-    await this.q("INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1,$2,$3)", [userId, tokenHash, expiresAt]);
+  async countUsers() {
+    const r = await this.q("SELECT count(*)::int AS n FROM users");
+    return r.rows[0].n as number;
+  }
+  async updatePasswordHash(userId: string, passwordHash: string) {
+    await this.q("UPDATE users SET password_hash=$2 WHERE id=$1", [userId, passwordHash]);
+  }
+  async setUserRole(userId: string, role: Role) {
+    const r = await this.q("UPDATE users SET role=$2 WHERE id=$1", [userId, role]);
+    return (r.rowCount ?? 0) > 0;
+  }
+  async createSession(userId: string, tokenHash: string, expiresAt: Date, csrfTokenHash?: string) {
+    // Cap active sessions: revoke oldest beyond MAX-1 before inserting.
+    await this.q(
+      `DELETE FROM sessions WHERE id IN (
+         SELECT id FROM sessions WHERE user_id=$1 AND expires_at>now()
+         ORDER BY created_at DESC OFFSET $2)`, [userId, MAX_SESSIONS_PER_USER - 1]);
+    const r = await this.q(
+      "INSERT INTO sessions(user_id,token_hash,expires_at,csrf_token_hash,last_seen_at) VALUES($1,$2,$3,$4,now()) RETURNING id",
+      [userId, tokenHash, expiresAt, csrfTokenHash ?? null]);
+    return r.rows[0].id as string;
   }
   async getUserBySession(tokenHash: string) {
     const r = await this.q(
-      "SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1 AND s.expires_at>now()",
-      [tokenHash],
+      `SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id
+       WHERE s.token_hash=$1 AND s.expires_at>now()
+         AND s.last_seen_at > now() - ($2 || ' milliseconds')::interval`,
+      [tokenHash, String(SESSION_IDLE_MS)],
     );
     const u = r.rows[0];
-    return u ? ({ id: u.id, email: u.email, name: u.name, passwordHash: u.password_hash, role: u.role } as User) : null;
+    if (!u) return null;
+    // Sliding idle window, touched at most hourly.
+    await this.q("UPDATE sessions SET last_seen_at=now() WHERE token_hash=$1 AND last_seen_at < now() - interval '1 hour'", [tokenHash]).catch(() => undefined);
+    return { id: u.id, email: u.email, name: u.name, passwordHash: u.password_hash, role: u.role } as User;
+  }
+  private mapSession(x: Record<string, unknown>): SessionInfo {
+    return {
+      id: x.id as string, userId: x.user_id as string,
+      csrfTokenHash: (x.csrf_token_hash as string | null) ?? null,
+      createdAt: new Date(x.created_at as string).toISOString(),
+      expiresAt: new Date(x.expires_at as string).toISOString(),
+      lastSeenAt: new Date((x.last_seen_at ?? x.created_at) as string).toISOString(),
+    };
+  }
+  async getSession(tokenHash: string) {
+    const r = await this.q(
+      `SELECT * FROM sessions WHERE token_hash=$1 AND expires_at>now()
+        AND last_seen_at > now() - ($2 || ' milliseconds')::interval`,
+      [tokenHash, String(SESSION_IDLE_MS)]);
+    return r.rows[0] ? this.mapSession(r.rows[0]) : null;
+  }
+  async listSessions(userId: string) {
+    const r = await this.q("SELECT * FROM sessions WHERE user_id=$1 AND expires_at>now() ORDER BY created_at DESC", [userId]);
+    return r.rows.map((x) => this.mapSession(x));
   }
   async deleteSession(tokenHash: string) { await this.q("DELETE FROM sessions WHERE token_hash=$1", [tokenHash]); }
+  async deleteSessionById(userId: string, sessionId: string) {
+    const r = await this.q("DELETE FROM sessions WHERE user_id=$1 AND id=$2", [userId, sessionId]);
+    return (r.rowCount ?? 0) > 0;
+  }
+  async deleteAllSessions(userId: string) {
+    const r = await this.q("DELETE FROM sessions WHERE user_id=$1", [userId]);
+    return r.rowCount ?? 0;
+  }
+  async rateLimitHit(key: string, windowSeconds: number) {
+    // Atomic fixed-window counter (PostgreSQL-backed; no Redis needed).
+    const r = await this.q(
+      `INSERT INTO rate_limits(key, window_start, count)
+       VALUES($1, to_timestamp(floor(extract(epoch from now()) / $2) * $2), 1)
+       ON CONFLICT (key, window_start) DO UPDATE SET count = rate_limits.count + 1
+       RETURNING count, extract(epoch from (window_start + ($2 || ' seconds')::interval - now())) AS retry`,
+      [key, windowSeconds]);
+    return { count: r.rows[0].count as number, retryAfterSeconds: Math.max(1, Math.ceil(Number(r.rows[0].retry))) };
+  }
+  async createPasswordReset(userId: string, tokenHash: string, expiresAt: Date) {
+    await this.q("UPDATE password_reset_tokens SET used_at=now() WHERE user_id=$1 AND used_at IS NULL", [userId]);
+    await this.q("INSERT INTO password_reset_tokens(user_id,token_hash,expires_at) VALUES($1,$2,$3)", [userId, tokenHash, expiresAt]);
+  }
+  async consumePasswordReset(tokenHash: string, newPasswordHash: string) {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const r = await client.query(
+        `UPDATE password_reset_tokens SET used_at=now()
+         WHERE token_hash=$1 AND used_at IS NULL AND expires_at>now() RETURNING user_id`, [tokenHash]);
+      if (!r.rows.length) { await client.query("ROLLBACK"); return null; }
+      const userId = r.rows[0].user_id as string;
+      await client.query("UPDATE users SET password_hash=$2 WHERE id=$1", [userId, newPasswordHash]);
+      await client.query("DELETE FROM sessions WHERE user_id=$1", [userId]);
+      await client.query("UPDATE password_reset_tokens SET used_at=now() WHERE user_id=$1 AND used_at IS NULL", [userId]);
+      await client.query("COMMIT");
+      return userId;
+    } catch (err) { await client.query("ROLLBACK").catch(() => undefined); throw err; }
+    finally { client.release(); }
+  }
+  async listAudit(userId?: string) {
+    const r = userId
+      ? await this.q("SELECT * FROM audit_log WHERE user_id=$1 ORDER BY created_at", [userId])
+      : await this.q("SELECT * FROM audit_log ORDER BY created_at");
+    return r.rows.map((x) => ({ userId: x.user_id, action: x.action, detail: x.detail ?? {}, createdAt: new Date(x.created_at).toISOString() }));
+  }
+  async purgeSecurityData() {
+    await this.q("DELETE FROM sessions WHERE expires_at<=now() OR last_seen_at <= now() - ($1 || ' milliseconds')::interval", [String(SESSION_IDLE_MS)]).catch(() => undefined);
+    await this.q("DELETE FROM password_reset_tokens WHERE expires_at<=now()").catch(() => undefined);
+    await this.q("DELETE FROM rate_limits WHERE window_start < now() - interval '1 day'").catch(() => undefined);
+    await this.q("DELETE FROM audit_log WHERE created_at < now() - interval '180 days'").catch(() => undefined);
+  }
   async ensureSeed(userId: string) {
     const c = await this.q("SELECT count(*)::int AS n FROM comparison_items WHERE user_id=$1", [userId]);
     if (c.rows[0].n === 0) {
@@ -374,8 +583,12 @@ export class PgStore implements Store {
       await client.query("BEGIN");
       const existing = await client.query("SELECT * FROM paper_orders WHERE user_id=$1 AND idempotency_key=$2", [userId, o.idempotencyKey]);
       if (existing.rows.length) {
-        await client.query("COMMIT");
         const x = existing.rows[0];
+        if (x.symbol !== o.symbol || x.side !== o.side || x.quantity !== o.quantity) {
+          await client.query("ROLLBACK");
+          throw new IdempotencyConflictError();
+        }
+        await client.query("COMMIT");
         return { duplicate: true, order: { id: x.id, symbol: x.symbol, side: x.side, quantity: x.quantity, price: Number(x.price), currency: x.currency, idempotencyKey: x.idempotency_key, createdAt: new Date(x.created_at).toISOString() } as Order };
       }
       const currency = currencyOf(o.symbol);
@@ -406,6 +619,9 @@ export class PgStore implements Store {
       const ins = await client.query(
         "INSERT INTO paper_orders(user_id,symbol,side,quantity,price,currency,idempotency_key) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id, created_at",
         [userId, o.symbol, o.side, o.quantity, o.price, currency, o.idempotencyKey]);
+      // Financial audit in the SAME transaction as wallet/holding/order.
+      await client.query("INSERT INTO audit_log(user_id,action,detail) VALUES($1,'paper.order',$2)",
+        [userId, JSON.stringify(sanitizeAuditDetail({ symbol: o.symbol, side: o.side, quantity: o.quantity, currency }))]);
       await client.query("COMMIT");
       return {
         duplicate: false,
@@ -429,6 +645,7 @@ export class PgStore implements Store {
           `INSERT INTO paper_wallets(user_id,currency,cash) VALUES($1,$2,$3)
            ON CONFLICT (user_id,currency) DO UPDATE SET cash=$3`, [userId, currency, cash]);
       }
+      await client.query("INSERT INTO audit_log(user_id,action,detail) VALUES($1,'paper.reset','{}')", [userId]);
       await client.query("COMMIT");
     } catch (err) {
       await client.query("ROLLBACK").catch(() => undefined);
@@ -517,7 +734,9 @@ export class PgStore implements Store {
       [userId, s.mode, s.finnhubKeyEncrypted, s.alphaVantageKeyEncrypted]);
   }
   async audit(userId: string | null, action: string, detail: Record<string, unknown>) {
-    await this.q("INSERT INTO audit_log(user_id,action,detail) VALUES($1,$2,$3)", [userId, action, JSON.stringify(detail)]).catch(() => undefined);
+    const { ip, userAgentHash, ...rest } = sanitizeAuditDetail(detail) as Record<string, unknown> & { ip?: string; userAgentHash?: string };
+    await this.q("INSERT INTO audit_log(user_id,action,detail,ip,user_agent_hash) VALUES($1,$2,$3,$4,$5)",
+      [userId, action, JSON.stringify(rest), ip ?? null, userAgentHash ?? null]).catch(() => undefined);
   }
   async close() { await this.pool.end(); }
 }

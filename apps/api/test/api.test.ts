@@ -31,6 +31,7 @@ describe("auth + tenant isolation", () => {
       payload: { email: "b@test.dev", password: "b-pass-12345", name: "B" },
     });
     const cookieB = `sca_session=${reg.cookies.find((c) => c.name === "sca_session")!.value}`;
+    const csrfB = reg.cookies.find((c) => c.name === "sca_csrf")!.value;
     const portB = await app.inject({ method: "GET", url: "/api/v1/portfolio", headers: { cookie: cookieB } });
     expect(portB.json().holdings).toHaveLength(0);
     expect(portB.json().orders).toHaveLength(0);
@@ -38,7 +39,7 @@ describe("auth + tenant isolation", () => {
     expect(portA.json().holdings).toHaveLength(1);
     // B cannot delete A's watchlist (IDOR)
     const wl = await store.createWatchlist(owner.id, "Owner list");
-    const del = await app.inject({ method: "DELETE", url: `/api/v1/watchlists/${wl.id}`, headers: { cookie: cookieB } });
+    const del = await app.inject({ method: "DELETE", url: `/api/v1/watchlists/${wl.id}`, headers: { cookie: cookieB, "x-csrf-token": csrfB } });
     expect(del.statusCode).toBe(404);
     expect(await store.listWatchlists(owner.id)).toHaveLength(1);
   });

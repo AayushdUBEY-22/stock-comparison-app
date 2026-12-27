@@ -5,12 +5,16 @@ import { hashPassword } from "./crypto.js";
 const store = createStore();
 const app = buildApp(store);
 
-// Seed owner from env (first boot only). In production set strong values.
+// Owner bootstrap (Phase 4): seed ONLY when zero users exist; refuse weak
+// passwords in production; remove OWNER_* env vars after first boot.
 const ownerEmail = process.env.OWNER_EMAIL;
 const ownerPassword = process.env.OWNER_PASSWORD;
+const WEAK = new Set(["password", "owner@example.com", "change-me", "admin", "letmein"]);
 if (ownerEmail && ownerPassword) {
-  const existing = await store.getUserByEmail(ownerEmail.toLowerCase());
-  if (!existing) {
+  if (process.env.NODE_ENV === "production" && (ownerPassword.length < 16 || WEAK.has(ownerPassword.toLowerCase()))) {
+    throw new Error("Refusing to boot: OWNER_PASSWORD must be >=16 chars and not a known default in production");
+  }
+  if ((await store.countUsers()) === 0) {
     const owner = await store.createUser(
       ownerEmail.toLowerCase(),
       process.env.OWNER_NAME ?? "Owner",
@@ -18,7 +22,8 @@ if (ownerEmail && ownerPassword) {
       "owner",
     );
     await store.ensureSeed(owner.id);
-    app.log.info({ email: ownerEmail }, "seeded owner account");
+    await store.audit(owner.id, "auth.bootstrap", {});
+    app.log.info("seeded owner account; remove OWNER_EMAIL/OWNER_PASSWORD env vars now");
   }
 }
 

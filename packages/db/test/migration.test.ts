@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 const sql = readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8");
+const sql2 = readFileSync(new URL("../migrations/0002_security.sql", import.meta.url), "utf8");
 
 describe("postgres migration integrity", () => {
   it("creates all core tables", () => {
@@ -33,5 +34,12 @@ describe("postgres migration integrity", () => {
   it("no secrets or proprietary runtime references", () => {
     expect(sql.toLowerCase()).not.toContain("hatch");
     expect(sql).not.toMatch(/api[_-]?key\s*=\s*['"][A-Za-z0-9]/);
+  });
+  it("0002 security migration is additive only", () => {
+    expect(sql2).toContain("ADD COLUMN IF NOT EXISTS last_seen_at");
+    expect(sql2).toContain("ADD COLUMN IF NOT EXISTS csrf_token_hash");
+    expect(sql2).toContain("CREATE TABLE IF NOT EXISTS rate_limits");
+    expect(sql2).toContain("CREATE TABLE IF NOT EXISTS password_reset_tokens");
+    expect(sql2).not.toMatch(/DROP TABLE|DROP COLUMN|TRUNCATE|DELETE FROM/i);
   });
 });

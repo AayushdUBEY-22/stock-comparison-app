@@ -6,11 +6,20 @@ import { useCallback, useEffect, useState } from "react";
    trend verdict, screener, SIP simulator, owner-only data-source settings. */
 
 type Json = Record<string, unknown>;
+function csrfToken(): string {
+  const m = document.cookie.match(/(?:^|; )sca_csrf=([^;]*)/);
+  return m ? decodeURIComponent(m[1]) : "";
+}
 async function api<T = Json>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? "GET").toUpperCase();
   const res = await fetch(path, {
     credentials: "include",
-    headers: { "Content-Type": "application/json" },
     ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(method !== "GET" ? { "x-csrf-token": csrfToken() } : {}),
+      ...(init?.headers ?? {}),
+    },
   });
   const data = (await res.json().catch(() => ({}))) as T & { error?: { message: string } };
   if (!res.ok) throw new Error(data.error?.message ?? `HTTP ${res.status}`);
