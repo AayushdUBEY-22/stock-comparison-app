@@ -64,7 +64,7 @@ const INTL_MAJORS: [string, string][] = [
 ];
 const INTL_TECH: [string, string][] = [
   ["PLTR", "Palantir"], ["COIN", "Coinbase"], ["SHOP", "Shopify"], ["UBER", "Uber"],
-  ["ABNB", "Airbnb"], ["SQ", "Block"], ["XYZ", "Block (XYZ)"], ["PYPL", "PayPal"],
+  ["ABNB", "Airbnb"], ["XYZ", "Block"], ["PYPL", "PayPal"],
   ["AVGO", "Broadcom"], ["TSM", "TSMC"], ["ASML", "ASML"], ["ARM", "Arm Holdings"],
   ["SMCI", "Super Micro Computer"], ["MU", "Micron"], ["QCOM", "Qualcomm"],
   ["TXN", "Texas Instruments"], ["AMAT", "Applied Materials"], ["LRCX", "Lam Research"],
@@ -74,11 +74,34 @@ const INTL_TECH: [string, string][] = [
   ["INTU", "Intuit"], ["BKNG", "Booking Holdings"],
 ];
 
+const IN_EXTENDED: [string, string][] = [
+  ["TECHM.NS", "Tech Mahindra"], ["HINDALCO.NS", "Hindalco Industries"],
+  ["BPCL.NS", "Bharat Petroleum"], ["IOC.NS", "Indian Oil Corporation"],
+  ["BAJAJ-AUTO.NS", "Bajaj Auto"], ["EICHERMOT.NS", "Eicher Motors"],
+  ["HEROMOTOCO.NS", "Hero MotoCorp"], ["TATACONSUM.NS", "Tata Consumer Products"],
+  ["APOLLOHOSP.NS", "Apollo Hospitals"], ["BRITANNIA.NS", "Britannia Industries"],
+  ["DABUR.NS", "Dabur India"], ["HAVELLS.NS", "Havells India"],
+  ["SIEMENS.NS", "Siemens India"], ["DLF.NS", "DLF Ltd"], ["IRCTC.NS", "IRCTC"],
+  ["ZYDUSLIFE.NS", "Zydus Lifesciences"], ["LUPIN.NS", "Lupin"],
+  ["BANKBARODA.NS", "Bank of Baroda"], ["PNB.NS", "Punjab National Bank"],
+  ["CANBK.NS", "Canara Bank"], ["IDFCFIRSTB.NS", "IDFC First Bank"],
+  ["INDUSINDBK.NS", "IndusInd Bank"], ["TATAPOWER.NS", "Tata Power"],
+  ["ADANIGREEN.NS", "Adani Green Energy"], ["VEDL.NS", "Vedanta"],
+  ["HINDZINC.NS", "Hindustan Zinc"], ["AMBUJACEM.NS", "Ambuja Cements"],
+  ["BERGEPAINT.NS", "Berger Paints"], ["UPL.NS", "UPL Ltd"],
+];
+const INTL_EXTENDED: [string, string][] = [
+  ["LLY", "Eli Lilly"], ["ABT", "Abbott Laboratories"], ["ACN", "Accenture"],
+  ["IBM", "IBM"], ["CAT", "Caterpillar"], ["GE", "GE Aerospace"],
+  ["HON", "Honeywell"], ["SBUX", "Starbucks"], ["AMGN", "Amgen"],
+];
 export const CATALOG: CatalogEntry[] = [
   ...IN_MAJORS.map(([symbol, name]) => ({ symbol, name, market: "IN" as Market, pack: "India majors" })),
   ...IN_FINANCE_ETF.map(([symbol, name]) => ({ symbol, name, market: "IN" as Market, pack: "India finance & ETFs" })),
   ...INTL_MAJORS.map(([symbol, name]) => ({ symbol, name, market: "INTL" as Market, pack: "International majors" })),
   ...INTL_TECH.map(([symbol, name]) => ({ symbol, name, market: "INTL" as Market, pack: "International tech & growth" })),
+  ...IN_EXTENDED.map(([symbol, name]) => ({ symbol, name, market: "IN" as Market, pack: "India extended" })),
+  ...INTL_EXTENDED.map(([symbol, name]) => ({ symbol, name, market: "INTL" as Market, pack: "International extended" })),
 ];
 export const catalogName = (symbol: string) =>
   CATALOG.find((c) => c.symbol === symbol)?.name ?? symbol;

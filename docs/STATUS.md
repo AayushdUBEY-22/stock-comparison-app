@@ -16,16 +16,17 @@ Last updated: 2026-12-28 IST
     in `docs/HOUSEKEEPING.md`
 
 ## Current phase
-- Phase 4 implemented (owner-approved 2026-12-28): security/auth hardening
-  complete per `docs/PHASE4_PLAN.md` defaults; report in `docs/PHASE4_REPORT.md`.
+- Phase 5 implemented (owner-approved 2026-12-28): feature parity + data
+  migration tests complete; report in `docs/PHASE5_REPORT.md`. Catalog now
+  167 (90 IN / 77 INTL, dead SQ removed), watchlist rename added,
+  `verifyMigration` + `migrate-cli --verify` parity check added.
   Phase 3 distinction preserved: migration code complete + dry-run verified,
-  actual PostgreSQL load NOT performed (no target DB); migration 0002 additive.
-  No deployment, no Redis/paid infra, original Muse app/DB untouched.
-  STOP after Phase 4 — Phase 5 needs explicit owner approval.
+  actual PostgreSQL load NOT performed (no target DB).
+  No deployment, no paid infra, original Muse app/DB untouched.
+  STOP after Phase 5 — Phase 6 (staging) needs explicit owner approval +
+  hosting decision.
 
 ## Pending tasks
-- Owner: add CI steps `npm run scan:secrets` + `npm run audit:security` to ci.yml
-  (integration cannot push workflows)
 - Owner decision: licensed market-data provider vs Yahoo unofficial feed risk
 - Owner decision: hosting provider (Phase 6) — no paid infra without approval
 - Rotate/confirm the Alpha Vantage key row in the original Muse app DB if real
@@ -34,9 +35,8 @@ Last updated: 2026-12-28 IST
 1. Data-source licensing direction before any public/commercial launch
 
 ## Tests and verification results
-- Local: typecheck pass, build pass, 57/57 tests pass (29 prior + 28 Phase 4
-  security tests: hashing/rehash, sessions, CSRF, IDOR, privilege escalation,
-  rate limits, reset, financial races, audit redaction)
+- Local: typecheck pass, build pass, 67/67 tests pass (57 prior + 10 Phase 5
+  parity/migration-verify tests)
 - Secret scan clean; npm audit script ready (sandbox registry blocks audit API)
 - CI run #5 (commit af5dc6d): build-test + docker-smoke SUCCESS
   https://github.com/AayushdUBEY-22/stock-comparison-app/actions/runs/52168669575
@@ -47,8 +47,6 @@ Last updated: 2026-12-28 IST
 ## Known risks
 - Yahoo Finance unofficial endpoints: ToS/throttling risk, no SLA
 - Alpha Vantage key sent as query parameter (provider requirement)
-- Standalone catalog ~127 symbols vs 167 in Muse version; live search covers rest
-- CI audit/secret-scan workflow steps need owner-applied ci.yml edit (scripts ready)
 - Argon2id deferred pending dependency review; email reset delivery pending cost decision
 - Original Muse app DB contains a plaintext Alpha Vantage key row (unverified)
 
@@ -57,7 +55,7 @@ Last updated: 2026-12-28 IST
 - Visibility: PUBLIC (owner changed 2026-12-28, verified private=false)
 - Default branch: main
 - Latest commit at closure: af5dc6d3e1908bc23f70441a7ac693bebb7f5b4a (Update ci.yml)
-- File manifest: 52 files after Phase 4 (incl. 0002 migration, reset CLI, security tests, scan script)
+- File manifest: 55 files after Phase 5 (incl. PHASE5_REPORT, verify + parity tests)
 
 ## Approval boundaries (standing)
 - No phase starts without explicit owner approval

@@ -350,6 +350,10 @@ function Watchlists({ data, reload }: { data: Json | null; reload: () => Promise
             await api(`/api/v1/watchlists/${String(w.id)}/items`, { method: "POST", body: JSON.stringify({ symbol }) });
             setSymbol(""); void reload();
           }}>Add</button>
+          <button onClick={async () => {
+            const next = window.prompt("Rename watchlist", String(w.name));
+            if (next) { await api(`/api/v1/watchlists/${String(w.id)}`, { method: "PUT", body: JSON.stringify({ name: next }) }); void reload(); }
+          }}>Rename</button>
           <button onClick={async () => { await api(`/api/v1/watchlists/${String(w.id)}`, { method: "DELETE" }); void reload(); }}>Delete list</button>
         </div>
       ))}

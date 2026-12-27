@@ -363,6 +363,13 @@ export function buildApp(store: Store) {
     const { name } = z.object({ name: z.string().min(1).max(60) }).strict().parse(req.body);
     return { watchlist: await store.createWatchlist(user.id, name) };
   });
+  app.put("/api/v1/watchlists/:id", async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { name } = z.object({ name: z.string().min(1).max(60) }).strict().parse(req.body);
+    const ok = await store.renameWatchlist(user.id, (req.params as { id: string }).id, name);
+    return ok ? { ok: true } : reply.code(404).send(err("not_found", "watchlist not found"));
+  });
   app.delete("/api/v1/watchlists/:id", async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;

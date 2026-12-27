@@ -89,6 +89,7 @@ export interface Store {
   listWatchlists(userId: string): Promise<Watchlist[]>;
   createWatchlist(userId: string, name: string): Promise<Watchlist>;
   deleteWatchlist(userId: string, id: string): Promise<boolean>;
+  renameWatchlist(userId: string, id: string, name: string): Promise<boolean>;
   addWatchlistItem(userId: string, watchlistId: string, symbol: string): Promise<boolean>;
   removeWatchlistItem(userId: string, watchlistId: string, symbol: string): Promise<boolean>;
   getPortfolio(userId: string): Promise<Portfolio>;
@@ -264,6 +265,12 @@ export class InMemoryStore implements Store {
     const before = d.watchlists.length;
     d.watchlists = d.watchlists.filter((w) => w.id !== id);
     return d.watchlists.length < before;
+  }
+  async renameWatchlist(userId: string, id: string, name: string) {
+    const w = this.d(userId).watchlists.find((x) => x.id === id);
+    if (!w) return false;
+    w.name = name;
+    return true;
   }
   async addWatchlistItem(userId: string, watchlistId: string, symbol: string) {
     const w = this.d(userId).watchlists.find((x) => x.id === watchlistId);
@@ -546,6 +553,10 @@ export class PgStore implements Store {
   }
   async deleteWatchlist(userId: string, id: string) {
     const r = await this.q("DELETE FROM watchlists WHERE user_id=$1 AND id=$2", [userId, id]);
+    return (r.rowCount ?? 0) > 0;
+  }
+  async renameWatchlist(userId: string, id: string, name: string) {
+    const r = await this.q("UPDATE watchlists SET name=$3 WHERE user_id=$1 AND id=$2", [userId, id, name]);
     return (r.rowCount ?? 0) > 0;
   }
   async addWatchlistItem(userId: string, watchlistId: string, symbol: string) {

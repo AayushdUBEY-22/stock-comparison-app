@@ -5,6 +5,9 @@
  *   node apps/api/dist/migrate-cli.js <export.json> --dry-run
  *   DATABASE_URL=postgres://... MIGRATION_OWNER_ID=<uuid> \
  *     node apps/api/dist/migrate-cli.js <export.json>
+ *   DATABASE_URL=... MIGRATION_OWNER_ID=<uuid> \
+ *     node apps/api/dist/migrate-cli.js <export.json> --verify
+ *     (read-only parity check of target vs export; exit 1 on mismatch)
  *
  * - --dry-run prints the transform report only; no database is touched.
  * - Load mode requires DATABASE_URL and MIGRATION_OWNER_ID (uuid of the
@@ -15,7 +18,8 @@
 import { readFileSync } from "node:fs";
 import pg from "pg";
 import {
-  loadTargetRows, transformExport, type SourceExport,
+  fetchTargetSnapshot, loadTargetRows, transformExport, verifyMigration,
+  type SourceExport,
 } from "@sca/db";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -23,6 +27,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const dryRun = args.includes("--dry-run");
+  const verify = args.includes("--verify");
   const file = args.find((a) => !a.startsWith("--"));
   if (!file) {
     console.error("usage: migrate-cli <export.json> [--dry-run]");
@@ -41,12 +46,19 @@ async function main(): Promise<void> {
   }
   const pool = new pg.Pool({ connectionString: databaseUrl });
   const client = await pool.connect();
+  const exec = async (text: string, params?: unknown[]) => {
+    const r = await client.query(text, params as unknown[]);
+    return { rows: r.rows as Record<string, unknown>[] };
+  };
   try {
+    if (verify) {
+      const result = verifyMigration(rows, await fetchTargetSnapshot(exec, ownerId));
+      console.log(JSON.stringify({ verify: result }, null, 2));
+      if (!result.ok) process.exitCode = 1;
+      return;
+    }
     await loadTargetRows(
-      async (text, params) => {
-        const r = await client.query(text, params as unknown[]);
-        return { rows: r.rows as Record<string, unknown>[] };
-      },
+      exec,
       ownerId,
       rows,
     );

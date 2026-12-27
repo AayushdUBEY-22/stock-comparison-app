@@ -320,3 +320,147 @@ export async function loadTargetRows(
     throw err;
   }
 }
+
+/* ---------------- Phase 5: parity verification ---------------- */
+
+/** Snapshot of what actually landed in the target for one owner. */
+export interface TargetSnapshot {
+  comparisonSymbols: string[];
+  watchlists: { name: string; items: string[] }[];
+  wallets: { currency: string; cash: string }[];
+  holdings: { symbol: string; quantity: number; avgPrice: string }[];
+  orderIdempotencyKeys: string[];
+  alerts: { symbol: string; condition: string; targetPrice: string }[];
+  /** null when no provider_settings row exists. Booleans = key present (value never read). */
+  providerKeysPresent: { finnhub: boolean; alphaVantage: boolean } | null;
+}
+
+export interface VerifyResult {
+  ok: boolean;
+  checks: { name: string; expected: string; actual: string; ok: boolean }[];
+  mismatches: string[];
+}
+
+const moneyEq = (a: string, b: string) => Number(a).toFixed(4) === Number(b).toFixed(4);
+const setEq = (a: string[], b: string[]) =>
+  a.length === b.length && [...a].sort().join(",") === [...b].sort().join(",");
+
+/**
+ * Pure parity check: expected rows (from transformExport) vs target snapshot.
+ * Provider keys: needs-reentry means the target must NOT have been given a key
+ * by migration; a key the owner re-entered afterwards is fine (reported, not
+ * a mismatch). Counts/symbols/money must match exactly.
+ */
+export function verifyMigration(rows: TargetRows, actual: TargetSnapshot): VerifyResult {
+  const checks: VerifyResult["checks"] = [];
+  const add = (name: string, expected: string, actualV: string, ok: boolean) =>
+    checks.push({ name, expected, actual: actualV, ok });
+
+  add("comparison symbols",
+    rows.comparisonItems.map((i) => i.symbol).join(","),
+    actual.comparisonSymbols.join(","),
+    setEq(rows.comparisonItems.map((i) => i.symbol), actual.comparisonSymbols));
+
+  add("watchlist count", String(rows.watchlists.length), String(actual.watchlists.length),
+    rows.watchlists.length === actual.watchlists.length);
+  for (const w of rows.watchlists) {
+    const found = actual.watchlists.find((x) => x.name === w.name);
+    add(`watchlist "${w.name}" items`,
+      w.items.map((i) => i.symbol).join(","),
+      found ? found.items.join(",") : "(missing)",
+      Boolean(found) && setEq(w.items.map((i) => i.symbol), found!.items));
+  }
+
+  for (const w of rows.wallets) {
+    const found = actual.wallets.find((x) => x.currency === w.currency);
+    add(`wallet ${w.currency} cash`, w.cash, found?.cash ?? "(missing)",
+      Boolean(found) && moneyEq(w.cash, found!.cash));
+  }
+
+  add("holdings count", String(rows.holdings.length), String(actual.holdings.length),
+    rows.holdings.length === actual.holdings.length);
+  for (const h of rows.holdings) {
+    const found = actual.holdings.find((x) => x.symbol === h.symbol);
+    add(`holding ${h.symbol}`, `${h.quantity}@${h.avgPrice}`,
+      found ? `${found.quantity}@${found.avgPrice}` : "(missing)",
+      Boolean(found) && found!.quantity === h.quantity && moneyEq(h.avgPrice, found!.avgPrice));
+  }
+
+  add("order idempotency keys",
+    rows.orders.map((o) => o.idempotencyKey).join(","),
+    actual.orderIdempotencyKeys.join(","),
+    setEq(rows.orders.map((o) => o.idempotencyKey), actual.orderIdempotencyKeys));
+
+  add("alerts count", String(rows.alerts.length), String(actual.alerts.length),
+    rows.alerts.length === actual.alerts.length);
+  for (const a of rows.alerts) {
+    const found = actual.alerts.find((x) =>
+      x.symbol === a.symbol && x.condition === a.condition && moneyEq(x.targetPrice, a.targetPrice));
+    add(`alert ${a.symbol} ${a.condition} ${a.targetPrice}`, "present",
+      found ? "present" : "(missing)", Boolean(found));
+  }
+
+  // Provider settings row must exist; key presence only reported (re-entry ok).
+  add("provider_settings row", "present",
+    actual.providerKeysPresent ? "present" : "(missing)",
+    actual.providerKeysPresent !== null);
+  if (actual.providerKeysPresent) {
+    add("provider keys (re-entry state)",
+      `finnhub needs-reentry=${rows.providerSettings.finnhubNeedsReentry}, alpha_vantage needs-reentry=${rows.providerSettings.alphaVantageNeedsReentry}`,
+      `finnhub key present=${actual.providerKeysPresent.finnhub}, alpha_vantage key present=${actual.providerKeysPresent.alphaVantage}`,
+      true); // informational: migration never writes keys; owner re-entry is expected
+  }
+
+  const mismatches = checks.filter((c) => !c.ok)
+    .map((c) => `${c.name}: expected ${c.expected}, actual ${c.actual}`);
+  return { ok: mismatches.length === 0, checks, mismatches };
+}
+
+/** Read the target snapshot for one owner (counts/symbols only, never key values). */
+export async function fetchTargetSnapshot(
+  exec: QueryExecutor, ownerId: string,
+): Promise<TargetSnapshot> {
+  const comp = await exec(
+    "SELECT symbol FROM comparison_items WHERE user_id=$1 ORDER BY symbol", [ownerId]);
+  const wls = await exec(
+    `SELECT w.name, coalesce(array_agg(i.symbol ORDER BY i.symbol)
+       FILTER (WHERE i.symbol IS NOT NULL), '{}') AS items
+     FROM watchlists w LEFT JOIN watchlist_items i ON i.watchlist_id=w.id
+     WHERE w.user_id=$1 GROUP BY w.id, w.name ORDER BY w.name`, [ownerId]);
+  const wallets = await exec(
+    "SELECT currency, cash::text AS cash FROM paper_wallets WHERE user_id=$1", [ownerId]);
+  const holdings = await exec(
+    "SELECT symbol, quantity, avg_price::text AS avg_price FROM paper_holdings WHERE user_id=$1",
+    [ownerId]);
+  const orders = await exec(
+    "SELECT idempotency_key FROM paper_orders WHERE user_id=$1", [ownerId]);
+  const alerts = await exec(
+    `SELECT symbol, condition, target_price::text AS target_price
+     FROM price_alerts WHERE user_id=$1 AND status='active'`, [ownerId]);
+  const provider = await exec(
+    `SELECT finnhub_key_encrypted IS NOT NULL AS finnhub_present,
+            alpha_vantage_key_encrypted IS NOT NULL AS alpha_present
+     FROM provider_settings WHERE user_id=$1`, [ownerId]);
+  return {
+    comparisonSymbols: comp.rows.map((r) => String(r.symbol)),
+    watchlists: wls.rows.map((r) => ({
+      name: String(r.name),
+      items: Array.isArray(r.items) ? r.items.map(String) : [],
+    })),
+    wallets: wallets.rows.map((r) => ({ currency: String(r.currency), cash: String(r.cash) })),
+    holdings: holdings.rows.map((r) => ({
+      symbol: String(r.symbol), quantity: Number(r.quantity), avgPrice: String(r.avg_price),
+    })),
+    orderIdempotencyKeys: orders.rows.map((r) => String(r.idempotency_key)),
+    alerts: alerts.rows.map((r) => ({
+      symbol: String(r.symbol), condition: String(r.condition),
+      targetPrice: String(r.target_price),
+    })),
+    providerKeysPresent: provider.rows.length
+      ? {
+          finnhub: Boolean(provider.rows[0].finnhub_present),
+          alphaVantage: Boolean(provider.rows[0].alpha_present),
+        }
+      : null,
+  };
+}
