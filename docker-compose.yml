@@ -1,0 +1,58 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: stock_comparison
+      POSTGRES_USER: sca
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sca_dev_password}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./packages/db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sca -d stock_comparison"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: "8080"
+      DATABASE_URL: postgres://sca:${POSTGRES_PASSWORD:-sca_dev_password}@postgres:5432/stock_comparison
+      OWNER_EMAIL: ${OWNER_EMAIL:-owner@example.com}
+      OWNER_PASSWORD: ${OWNER_PASSWORD:-change-me-please}
+      OWNER_NAME: ${OWNER_NAME:-Owner}
+      SESSION_SECRET: ${SESSION_SECRET:-dev-only-change-me}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
+      FINNHUB_API_KEY: ${FINNHUB_API_KEY:-}
+      ALPHA_VANTAGE_API_KEY: ${ALPHA_VANTAGE_API_KEY:-}
+    ports:
+      - "${API_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker:
+    build: .
+    command: ["node", "apps/api/dist/worker.js"]
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      DATABASE_URL: postgres://sca:${POSTGRES_PASSWORD:-sca_dev_password}@postgres:5432/stock_comparison
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  web:
+    image: nginx:alpine
+    volumes:
+      - ./apps/web/dist:/usr/share/nginx/html:ro
+      - ./infra/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "${WEB_PORT:-5173}:80"
+    depends_on:
+      - api
+
+volumes:
+  pgdata:
