@@ -16,21 +16,22 @@ Last updated: 2026-12-28 IST
     in `docs/HOUSEKEEPING.md`
 
 ## Current phase
-- Phase 2 closure complete. Phase 3 plan prepared (`docs/PHASE3_PLAN.md`),
-  implementation NOT started — awaiting explicit owner approval.
+- Phase 3 implemented (owner-approved 2026-12-28): migration tooling + tests
+  + dry-run on real export complete (`docs/PHASE3_REPORT.md`). Actual
+  PostgreSQL load pending a target database (CI Compose is disposable);
+  no deployment, original Muse app/DB untouched.
 
 ## Pending tasks
-- Owner decision: approve Phase 3 (PostgreSQL migration) per plan
 - Owner decision: licensed market-data provider vs Yahoo unofficial feed risk
 - Owner decision: hosting provider (Phase 6) — no paid infra without approval
 - Rotate/confirm the Alpha Vantage key row in the original Muse app DB if real
 
 ## Decisions required from owner
-1. Approve Phase 3 implementation (plan in `docs/PHASE3_PLAN.md`)
-2. Data-source licensing direction before any public/commercial launch
+1. Data-source licensing direction before any public/commercial launch
 
 ## Tests and verification results
-- Local: typecheck pass, build pass, 21/21 tests pass (financial maths,
+- Local: typecheck pass, build pass, 29/29 tests pass (21 prior + 8 Phase 3
+  migration tests; financial maths,
   concurrent orders, idempotency, tenant isolation, outbox, migration integrity)
 - CI run #5 (commit af5dc6d): build-test + docker-smoke SUCCESS
   https://github.com/AayushdUBEY-22/stock-comparison-app/actions/runs/52168669575
@@ -50,7 +51,7 @@ Last updated: 2026-12-28 IST
 - Visibility: PUBLIC (owner changed 2026-12-28, verified private=false)
 - Default branch: main
 - Latest commit at closure: af5dc6d3e1908bc23f70441a7ac693bebb7f5b4a (Update ci.yml)
-- File manifest: 42 files after STATUS/PHASE3_PLAN docs (40 before)
+- File manifest: 46 files after Phase 3 tooling/report
 
 ## Approval boundaries (standing)
 - No phase starts without explicit owner approval
