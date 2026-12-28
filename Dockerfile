@@ -27,5 +27,5 @@ COPY --from=build /app/packages/db/package.json ./packages/db/package.json
 COPY --from=build /app/packages/db/migrations ./packages/db/migrations
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-  CMD wget -qO- http://127.0.0.1:8080/healthz || exit 1
+  CMD wget -qO- "http://127.0.0.1:${PORT:-8080}/healthz" || exit 1
 CMD ["node", "apps/api/dist/index.js"]

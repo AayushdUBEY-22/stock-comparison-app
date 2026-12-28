@@ -16,27 +16,35 @@ Last updated: 2026-12-28 IST
     in `docs/HOUSEKEEPING.md`
 
 ## Current phase
+- Phase 6 staging package ready (owner-approved 2026-12-28, "Do it"):
+  `render.yaml` Blueprint (free Docker web service + free Postgres,
+  single-service mode) + `docs/PHASE6_STAGING.md` launch checklist.
+  Single-service flags added (default off, compose/CI unchanged):
+  `SERVE_STATIC_WEB`, `RUN_MIGRATIONS_ON_BOOT`, `RUN_WORKER_IN_PROCESS`.
+  **Actual staging launch pending owner Render account click** — no account
+  created from here, no paid infra, no production deployment.
+  Phase 3 distinction preserved: migration code complete + dry-run verified,
+  actual PostgreSQL load NOT performed yet — it happens against the staging
+  DB after launch (`migrate-cli` load + `--verify`, steps in PHASE6 doc).
 - Phase 5 implemented (owner-approved 2026-12-28): feature parity + data
   migration tests complete; report in `docs/PHASE5_REPORT.md`. Catalog now
   167 (90 IN / 77 INTL, dead SQ removed), watchlist rename added,
   `verifyMigration` + `migrate-cli --verify` parity check added.
-  Phase 3 distinction preserved: migration code complete + dry-run verified,
-  actual PostgreSQL load NOT performed (no target DB).
   No deployment, no paid infra, original Muse app/DB untouched.
-  STOP after Phase 5 — Phase 6 (staging) needs explicit owner approval +
-  hosting decision.
 
 ## Pending tasks
+- Owner: launch staging via Render Blueprint (docs/PHASE6_STAGING.md),
+  then run migration load + `--verify` against staging DB
 - Owner decision: licensed market-data provider vs Yahoo unofficial feed risk
-- Owner decision: hosting provider (Phase 6) — no paid infra without approval
 - Rotate/confirm the Alpha Vantage key row in the original Muse app DB if real
 
 ## Decisions required from owner
 1. Data-source licensing direction before any public/commercial launch
 
 ## Tests and verification results
-- Local: typecheck pass, build pass, 67/67 tests pass (57 prior + 10 Phase 5
-  parity/migration-verify tests)
+- Local: typecheck pass, build pass, 74/74 tests pass (67 prior + 7 Phase 6
+  single-service staging tests); single-service live smoke verified locally
+  (healthz, UI at /, SPA fallback, JSON API 404); render.yaml parses
 - Secret scan clean; npm audit script ready (sandbox registry blocks audit API)
 - CI run #5 (commit af5dc6d): build-test + docker-smoke SUCCESS
   https://github.com/AayushdUBEY-22/stock-comparison-app/actions/runs/52168669575

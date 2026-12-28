@@ -13,6 +13,8 @@ import {
   verifyDummyPassword, verifyPassword,
 } from "./crypto.js";
 import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { extname, join, resolve, sep } from "node:path";
 import { evaluateAlerts } from "./worker.js";
 
 const symbolSchema = z.string().regex(/^[A-Za-z0-9.\-^=&]{1,20}$/).transform((s) => s.toUpperCase());
@@ -38,7 +40,11 @@ export function buildApp(store: Store) {
     reply.header("x-content-type-options", "nosniff");
     reply.header("x-frame-options", "DENY");
     reply.header("referrer-policy", "no-referrer");
-    reply.header("content-security-policy", "default-src 'self'; frame-ancestors 'none'");
+    // API: strict CSP. Web UI (single-service staging mode): same policy the
+    // nginx compose service sends (React inline styles need style unsafe-inline).
+    reply.header("content-security-policy", req.url.startsWith("/api/")
+      ? "default-src 'self'; frame-ancestors 'none'"
+      : "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'");
     if (isProd()) reply.header("strict-transport-security", "max-age=31536000; includeSubDomains");
     if (req.url.startsWith("/api/")) reply.header("cache-control", "no-store");
     const origin = req.headers.origin;
@@ -562,6 +568,49 @@ export function buildApp(store: Store) {
     await store.audit(user.id, "settings.data-source", { ...auditCtx(req), mode: body.mode });
     return { ok: true, mode: body.mode };
   });
+
+  /* Single-service mode (Phase 6 staging): API also serves the built web UI
+   * same-origin, so session/CSRF cookies work without a second service.
+   * Opt-in via SERVE_STATIC_WEB=1; compose keeps using nginx. */
+  if (process.env.SERVE_STATIC_WEB === "1") {
+    const candidates = [
+      process.env.WEB_DIST_DIR,
+      join(process.cwd(), "apps/web/dist"),
+      join(process.cwd(), "../web/dist"),
+      resolve(new URL(".", import.meta.url).pathname, "../../web/dist"),
+    ].filter(Boolean) as string[];
+    const distDir = candidates.map((c) => resolve(c)).find((c) => existsSync(join(c, "index.html")));
+    if (!distDir) {
+      app.log.warn({ candidates }, "SERVE_STATIC_WEB=1 but no web dist found; UI not served");
+    } else {
+      const MIME: Record<string, string> = {
+        ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8", ".json": "application/json",
+        ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg",
+        ".ico": "image/x-icon", ".woff2": "font/woff2", ".map": "application/json",
+      };
+      const serveFile = (reply: FastifyReply, file: string) => {
+        const immutable = file.includes(`${sep}assets${sep}`);
+        return reply
+          .header("content-type", MIME[extname(file)] ?? "application/octet-stream")
+          .header("cache-control", immutable ? "public, max-age=31536000, immutable" : "no-cache")
+          .send(readFileSync(file));
+      };
+      app.setNotFoundHandler((req, reply) => {
+        const path = decodeURIComponent(req.url.split("?")[0]);
+        if (req.method !== "GET" || path.startsWith("/api/")) {
+          return reply.code(404).send(err("not_found", "not found"));
+        }
+        const target = resolve(join(distDir, `.${path}`));
+        if (target !== distDir && !target.startsWith(distDir + sep)) {
+          return reply.code(404).send(err("not_found", "not found"));
+        }
+        if (extname(target) && existsSync(target)) return serveFile(reply, target);
+        return serveFile(reply, join(distDir, "index.html")); // SPA fallback
+      });
+      app.log.info({ distDir }, "serving static web UI (single-service mode)");
+    }
+  }
 
   return app;
 }

@@ -1,0 +1,76 @@
+# Render Blueprint — Phase 6 STAGING (free tier, single-service mode).
+#
+# Topology: ONE free Docker web service + ONE free Postgres database.
+# Render has no free background worker, so the API runs in single-service
+# mode: it serves the built web UI same-origin (SERVE_STATIC_WEB=1), applies
+# the idempotent DB migrations on boot (RUN_MIGRATIONS_ON_BOOT=1), and runs
+# the outbox worker in-process (RUN_WORKER_IN_PROCESS=1).
+#
+# Free-tier caveats (checked Dec 2026, verify current terms at render.com):
+#  - Web service: 0.1 CPU / 512 MB, spins down after 15 min idle (~1 min wake),
+#    750 free instance hours/workspace/month. In-process worker pauses while
+#    asleep; alerts/outbox catch up on wake. Alert evaluation also runs on
+#    portfolio load, so nothing is lost, just delayed.
+#  - Postgres: 1 GB, NO backups, EXPIRES 30 days after creation (14-day grace
+#    to upgrade, then deleted). Staging data is disposable — that is the point.
+#  - This is staging only. Production needs paid always-on + backed-up DB
+#    (Phase 8, separate owner approval).
+#
+# Launch: Render Dashboard -> New -> Blueprint -> connect this GitHub repo.
+# You will be prompted for the sync:false values below. See
+# docs/PHASE6_STAGING.md for the full checklist.
+
+services:
+  - type: web
+    name: stock-comparison-app-staging
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Render injects PORT (10000); the app reads it. Do not hardcode.
+      - key: DATABASE_URL
+        fromDatabase:
+          name: sca-staging-db
+          property: connectionString
+      - key: SESSION_SECRET
+        generateValue: true
+      # Must be exactly 64 hex chars (AES-256 key). Generate locally:
+      #   node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+      # Losing/changing it makes stored provider keys undecryptable.
+      - key: ENCRYPTION_KEY
+        sync: false
+      # Owner bootstrap: used only when zero users exist, password must be
+      # >=16 chars in production. Delete both vars after first login.
+      - key: OWNER_EMAIL
+        sync: false
+      - key: OWNER_PASSWORD
+        sync: false
+      - key: OWNER_NAME
+        value: Owner
+      - key: REGISTRATION_MODE
+        value: closed
+      - key: SERVE_STATIC_WEB
+        value: "1"
+      - key: RUN_MIGRATIONS_ON_BOOT
+        value: "1"
+      - key: RUN_WORKER_IN_PROCESS
+        value: "1"
+      # Optional provider keys; app works without them (Yahoo public feed).
+      # Prefer entering them later in the app's owner-only settings UI.
+      - key: FINNHUB_API_KEY
+        sync: false
+      - key: ALPHA_VANTAGE_API_KEY
+        sync: false
+
+databases:
+  - name: sca-staging-db
+    plan: free
+    region: singapore
+    databaseName: stock_comparison
+    user: sca

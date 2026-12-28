@@ -7,6 +7,8 @@
  * Alert triggering writes the outbox event in the same transaction.
  */
 import { randomUUID } from "node:crypto";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import pg from "pg";
 import { applyBuy, applySell, currencyOf, type Holding } from "@sca/domain";
 
@@ -395,6 +397,23 @@ export class PgStore implements Store {
   }
   private async q<T extends pg.QueryResultRow = pg.QueryResultRow>(sql: string, params: unknown[] = []) {
     return this.pool.query<T>(sql, params as never[]);
+  }
+  /** Apply packages/db/migrations/*.sql in order. All statements are
+   * IF NOT EXISTS / additive, so re-running on every boot is a no-op.
+   * Used on hosts without compose initdb (Phase 6 staging); gated by
+   * RUN_MIGRATIONS_ON_BOOT=1 in index.ts. Returns applied file names. */
+  async initSchema(): Promise<string[]> {
+    const candidates = [
+      process.env.MIGRATIONS_DIR,
+      join(process.cwd(), "packages/db/migrations"),
+      join(process.cwd(), "../../packages/db/migrations"),
+      resolve(new URL(".", import.meta.url).pathname, "../../../packages/db/migrations"),
+    ].filter(Boolean) as string[];
+    const dir = candidates.map((c) => resolve(c)).find((c) => existsSync(c));
+    if (!dir) throw new Error(`migrations dir not found (looked in: ${candidates.join(", ")})`);
+    const files = readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
+    for (const f of files) await this.pool.query(readFileSync(join(dir, f), "utf8"));
+    return files;
   }
   async createUser(email: string, name: string, passwordHash: string, role: Role) {
     const r = await this.q("INSERT INTO users(email,name,password_hash,role) VALUES($1,$2,$3,$4) RETURNING id,email,name,password_hash,role", [email, name, passwordHash, role]);
