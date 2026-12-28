@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 import { evaluateAlerts } from "./worker.js";
+import { OG_IMAGE_BASE64 } from "./og-image.js";
 
 const symbolSchema = z.string().regex(/^[A-Za-z0-9.\-^=&]{1,20}$/).transform((s) => s.toUpperCase());
 const SESSION_COOKIE = "sca_session";
@@ -138,6 +139,18 @@ export function buildApp(store: Store) {
 
   /* health */
   app.get("/healthz", async () => ({ ok: true, store: store.kind }));
+
+  /* Social preview image (og:image / twitter:image in apps/web/index.html).
+   * Base64-embedded PNG decoded once at startup; registered as a real route
+   * so it wins over the single-service SPA fallback below. Public: crawlers
+   * (LinkedIn/X) fetch it unauthenticated. */
+  const ogImage = Buffer.from(OG_IMAGE_BASE64, "base64");
+  app.get("/og-image.png", async (_req, reply) =>
+    reply
+      .header("content-type", "image/png")
+      .header("content-length", String(ogImage.length))
+      .header("cache-control", "public, max-age=86400")
+      .send(ogImage));
   app.get("/readyz", async (_req, reply) => {
     try { await store.getComparison("00000000-0000-0000-0000-000000000000"); return { ok: true }; }
     catch { return reply.code(503).send(err("not_ready", "store unavailable")); }
