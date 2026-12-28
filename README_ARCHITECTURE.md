@@ -34,8 +34,8 @@ flowchart LR
     API -->|SQL, user_id-scoped| DB
     Worker -->|claim SKIP LOCKED| DB
     API -->|history, search, scores| Yahoo
-    API -->|current price override| Finnhub
-    API -->|current price override| AV
+    API -->|price override + fallback quote| Finnhub
+    API -->|price override + fallback quote| AV
 ```
 
 Design invariants that hold across every topology:
@@ -298,7 +298,14 @@ flowchart TD
     Req["getQuote(symbol, keys, range)"] --> Cache{"60s in-memory<br/>cache hit?"}
     Cache -->|yes| Base["Cached Yahoo quote"]
     Cache -->|no| Yahoo["Yahoo chart API<br/>query1.finance.yahoo.com/v8/finance/chart<br/>daily bars, meta, 52w high/low"]
-    Yahoo -->|error / no price| Fail["Throw — caller shows<br/>unavailable, never fake"]
+    Yahoo -->|error / no price| Fallback{"Key configured<br/>and mode != yahoo?"}
+    Fallback -->|no| Fail["Throw — caller shows<br/>unavailable, never fake"]
+    Fallback -->|Finnhub key + INTL| FHQuote["Finnhub /quote (+ /stock/candle<br/>if plan allows; else price-only,<br/>historyUnavailable)"]
+    Fallback -->|Alpha Vantage key| AVQuote["Alpha Vantage TIME_SERIES_DAILY<br/>compact, .NS -> .BSE listing"]
+    FHQuote -->|success| OutFB["Fallback quote, source: Finnhub<br/>(cached 60s)"]
+    AVQuote -->|success| OutFB2["Fallback quote, source: Alpha Vantage<br/>(cached 15 min, quota)"]
+    FHQuote -->|failure| AVQuote
+    AVQuote -->|failure| Fail
     Yahoo --> Base2["Base quote: price, change%,<br/>closes, bars, momentum score"]
     Base --> Mode{"mode != yahoo<br/>and key configured?"}
     Base2 --> Mode
@@ -317,13 +324,26 @@ Key facts, stated plainly:
   search, and therefore charts and trend scores come from Yahoo's
   unofficial public endpoints (`/v8/finance/chart`, `/v1/finance/search`),
   fetched with a browser-like User-Agent and a 15 s timeout.
-- **Finnhub / Alpha Vantage only override the current price** when a key is
+- **Finnhub / Alpha Vantage override the current price** when a key is
   configured (per-user encrypted settings first, env vars as fallback) and
   mode is not `yahoo`. Finnhub is applied to international symbols only;
   Alpha Vantage to any symbol. Provider failure silently falls back to the
-  Yahoo price. Consequently, **if Yahoo is blocked from the host's IP, a
-  key does not restore quotes** — the base fetch throws first. This is the
-  app's biggest external dependency risk (section 15).
+  Yahoo price.
+- **Key-provider fallback when Yahoo fails.** If the Yahoo base fetch
+  throws (the observed Render case: datacenter-IP blocking blanked every
+  price) and a key is configured, the key provider serves the whole quote:
+  Finnhub `/quote` first for international symbols, then Alpha Vantage
+  `TIME_SERIES_DAILY` (compact, ~100 sessions) for any symbol. Finnhub
+  candle history is premium on free plans, so a candle failure degrades to
+  a price-only quote with `historyUnavailable: true`, empty closes/bars and
+  `score: null` — labelled in the UI, never faked. Alpha Vantage has no
+  `.NS` symbols, so Indian symbols resolve to the `.BSE` listing and are
+  labelled "Alpha Vantage (BSE listing)"; indices (`^…`) are unsupported
+  there and fail honestly. Fallback quotes are cached per provider
+  (Finnhub 60 s, Alpha Vantage 15 min to protect the ~25 calls/day free
+  quota). With no key, or mode `yahoo`, a Yahoo failure still throws and
+  the caller shows unavailable. Search remains Yahoo-only. Yahoo remains
+  the app's biggest external dependency risk (section 16).
 - **Caching**: per-process `Map`, key `symbol:range`, 60 s TTL. No shared
   cache; each API instance caches independently.
 - **Labelling**: every quote carries `source`, `asOf` (ISO timestamp) and
@@ -736,10 +756,12 @@ flagged).
 
 1. **Yahoo dependency (highest risk).** Unofficial endpoints, no SLA,
    ToS/redistribution questions, and datacenter-IP blocking — already
-   observed as blank prices from cloud hosting. Finnhub/Alpha Vantage keys
-   only override the current price; history/scores/search still need
-   Yahoo. A public/commercial launch needs a licensed provider, and the
-   provider layer would need a history-capable source.
+   observed as blank prices from cloud hosting. A configured
+   Finnhub/Alpha Vantage key now restores quotes via the fallback path
+   (section 5), but with free-tier limits: Finnhub is US-only and may be
+   price-only, Alpha Vantage is ~25 calls/day with BSE-listing prices for
+   Indian symbols, and search still needs Yahoo. A public/commercial
+   launch needs a licensed provider.
 2. **Free-tier staging is disposable.** DB expiry in ~30 days, no backups,
    sleep/wake latency, in-process worker pauses. Not production.
 3. **Alerts are periodic, not real-time.** Evaluation on Alerts-tab load

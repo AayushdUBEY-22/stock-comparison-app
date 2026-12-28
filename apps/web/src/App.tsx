@@ -33,6 +33,7 @@ const pct = (n: number | null | undefined) =>
 interface Quote {
   symbol: string; name: string; market: string; currency: string; price: number;
   changePercent: number | null; source: string; asOf: string; marketState: string;
+  historyUnavailable?: boolean;
   score: { score: number; label: string; reasons: string[]; cautions: string[] } | null;
 }
 
@@ -42,7 +43,7 @@ function QuoteRow({ q, action }: { q: Quote; action?: React.ReactNode }) {
       <div>
         <strong>{q.symbol}</strong> <span className="muted">{q.name}</span>{" "}
         <span className="badge">{q.market === "IN" ? "🇮🇳 Indian" : "🌍 International"}</span>
-        <div className="muted">{q.source} · {new Date(q.asOf).toLocaleString()} · {q.marketState}</div>
+        <div className="muted">{q.source} · {new Date(q.asOf).toLocaleString()} · {q.marketState}{q.historyUnavailable ? " · price only, history unavailable" : ""}</div>
       </div>
       <div style={{ textAlign: "right" }}>
         <div>{fmt(q.price, q.currency)}{" "}

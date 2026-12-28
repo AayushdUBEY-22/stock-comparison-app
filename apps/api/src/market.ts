@@ -1,6 +1,12 @@
 /**
  * Market data providers. Yahoo Finance public endpoints are the no-key
  * primary; Finnhub / Alpha Vantage are optional when a key is configured.
+ * With a key configured, the provider refreshes the current price on top of
+ * the Yahoo base quote — and if Yahoo itself fails (e.g. its unofficial
+ * endpoints block the host's datacenter IP, as on Render), the key provider
+ * becomes the fallback source for the whole quote, so prices do not go
+ * blank. Fallback history may be unavailable (Finnhub candles are premium
+ * on free plans); that is labelled via `historyUnavailable`, never faked.
  * Every quote carries source + asOf + marketState. Prices are never invented:
  * on provider failure the caller gets an error/stale label, not a fake number.
  * NOTE: Yahoo unofficial endpoints have no SLA and ToS/redistribution risk —
@@ -16,6 +22,9 @@ export interface Quote {
   week52High: number | null; week52Low: number | null;
   closes: number[]; bars: { t: number; o: number; h: number; l: number; c: number; v: number }[];
   score: ReturnType<typeof momentumScore> | null;
+  /** True when only a current price could be fetched (key-provider fallback
+   *  without usable history): closes/bars/score are empty/null, honestly. */
+  historyUnavailable?: boolean;
 }
 
 const IN_MAJORS: [string, string][] = [
@@ -170,6 +179,56 @@ export async function yahooQuote(symbol: string, range = "6mo"): Promise<Quote> 
   return quote;
 }
 
+const RANGE_DAYS: Record<string, number> = { "1mo": 31, "3mo": 92, "6mo": 183, "1y": 366 };
+const rangeDays = (range: string) => RANGE_DAYS[range] ?? 183;
+
+function marketStateOf(asOfTsSec: number): Quote["marketState"] {
+  const ageMin = (Date.now() / 1000 - asOfTsSec) / 60;
+  return ageMin < 20 ? "live" : ageMin < 60 * 24 ? "delayed" : "closed";
+}
+
+/** Assemble a Quote from a key provider's price + whatever history it gave. */
+function providerQuote(
+  symbol: string, source: string, price: number,
+  changePercent: number | null, asOfTsSec: number, bars: Quote["bars"],
+): Quote {
+  const closes = bars.map((b) => b.c);
+  return {
+    symbol,
+    name: catalogName(symbol),
+    market: marketOf(symbol),
+    currency: currencyOf(symbol),
+    price,
+    changePercent,
+    source,
+    asOf: new Date(asOfTsSec * 1000).toISOString(),
+    marketState: marketStateOf(asOfTsSec),
+    week52High: null,
+    week52Low: null,
+    closes,
+    bars,
+    score: closes.length >= 10 ? momentumScore(closes) : null,
+    historyUnavailable: bars.length < 2,
+  };
+}
+
+/* Fallback quotes are cached per provider so a Yahoo outage does not turn
+ * into a provider-quota outage. Alpha Vantage free tier is ~25 calls/day,
+ * so its fallback cache is deliberately longer. */
+const fallbackCache = new Map<string, { at: number; quote: Quote }>();
+const FALLBACK_CACHE_MS: Record<string, number> = { Finnhub: CACHE_MS, "Alpha Vantage": 15 * 60_000 };
+
+async function cachedFallback(
+  provider: string, symbol: string, range: string, fn: () => Promise<Quote>,
+): Promise<Quote> {
+  const key = `${provider}:${symbol}:${range}`;
+  const hit = fallbackCache.get(key);
+  if (hit && Date.now() - hit.at < (FALLBACK_CACHE_MS[provider] ?? CACHE_MS)) return hit.quote;
+  const quote = await fn();
+  fallbackCache.set(key, { at: Date.now(), quote });
+  return quote;
+}
+
 export async function finnhubPrice(symbol: string, apiKey: string): Promise<number> {
   const data = (await fetchJson(
     `https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(symbol)}`,
@@ -179,21 +238,139 @@ export async function finnhubPrice(symbol: string, apiKey: string): Promise<numb
   return data.c;
 }
 
+/**
+ * Full quote from Finnhub alone (Yahoo-down fallback). /quote gives the
+ * current price; /stock/candle history is premium on free plans, so a
+ * candle failure degrades to a price-only quote labelled
+ * historyUnavailable instead of failing the whole quote.
+ */
+export async function finnhubQuote(symbol: string, apiKey: string, range = "6mo"): Promise<Quote> {
+  return cachedFallback("Finnhub", symbol, range, async () => {
+    const headers = { "X-Finnhub-Token": apiKey };
+    const data = (await fetchJson(
+      `https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(symbol)}`, headers,
+    )) as { c?: number; pc?: number; dp?: number; t?: number };
+    if (!data.c) throw new Error("Finnhub returned no price");
+    const price = data.c;
+    const changePercent = data.dp ?? (data.pc ? ((price - data.pc) / data.pc) * 100 : null);
+    let bars: Quote["bars"] = [];
+    try {
+      const to = Math.floor(Date.now() / 1000);
+      const from = to - rangeDays(range) * 86_400;
+      const candle = (await fetchJson(
+        `https://finnhub.io/api/v1/stock/candle?symbol=${encodeURIComponent(symbol)}&resolution=D&from=${from}&to=${to}`,
+        headers,
+      )) as { s?: string; t?: number[]; o?: number[]; h?: number[]; l?: number[]; c?: number[]; v?: number[] };
+      if (candle.s === "ok" && candle.t && candle.c) {
+        bars = candle.t
+          .map((t, i) => ({
+            t: t * 1000,
+            o: candle.o?.[i] ?? candle.c![i], h: candle.h?.[i] ?? candle.c![i],
+            l: candle.l?.[i] ?? candle.c![i], c: candle.c![i], v: candle.v?.[i] ?? 0,
+          }))
+          .filter((b) => Number.isFinite(b.c));
+      }
+    } catch {
+      bars = []; // premium/failed history: price-only quote, labelled as such
+    }
+    return providerQuote(symbol, "Finnhub", price, changePercent, data.t || Date.now() / 1000, bars);
+  });
+}
+
+/** Alpha Vantage symbol mapping: Indian listings use the .BSE suffix there
+ *  (no .NS), class shares use a dot (BRK.B). Indices are unsupported. */
+function alphaVantageSymbol(symbol: string): string {
+  if (symbol.startsWith("^")) throw new Error(`Alpha Vantage does not support index ${symbol}`);
+  const inMatch = symbol.match(/^(.+)\.(NS|BO)$/i);
+  if (inMatch) return `${inMatch[1]}.BSE`;
+  return symbol.replace("-", ".");
+}
+
 export async function alphaVantagePrice(symbol: string, apiKey: string): Promise<number> {
   // Alpha Vantage only supports apikey query auth (documented method).
   const data = (await fetchJson(
-    `https://www.alphavantage.co/query?function=GLOBAL_QUOTE&symbol=${encodeURIComponent(symbol)}&apikey=${encodeURIComponent(apiKey)}`,
+    `https://www.alphavantage.co/query?function=GLOBAL_QUOTE&symbol=${encodeURIComponent(alphaVantageSymbol(symbol))}&apikey=${encodeURIComponent(apiKey)}`,
   )) as { "Global Quote"?: { "05. price"?: string } };
   const price = Number(data["Global Quote"]?.["05. price"]);
   if (!price) throw new Error("Alpha Vantage returned no price (quota?)");
   return price;
 }
 
+/**
+ * Full quote from Alpha Vantage alone (Yahoo-down fallback):
+ * TIME_SERIES_DAILY compact (~100 sessions) gives real history + latest
+ * close in one call, which matters at ~25 free calls/day. Indian symbols
+ * resolve to their BSE listing and are labelled as such.
+ */
+export async function alphaVantageQuote(symbol: string, apiKey: string, range = "6mo"): Promise<Quote> {
+  return cachedFallback("Alpha Vantage", symbol, range, async () => {
+    const avSymbol = alphaVantageSymbol(symbol);
+    const data = (await fetchJson(
+      `https://www.alphavantage.co/query?function=TIME_SERIES_DAILY&symbol=${encodeURIComponent(avSymbol)}&outputsize=compact&apikey=${encodeURIComponent(apiKey)}`,
+    )) as {
+      "Time Series (Daily)"?: Record<string, Record<string, string>>;
+      Note?: string; Information?: string; "Error Message"?: string;
+    };
+    const series = data["Time Series (Daily)"];
+    if (!series) {
+      throw new Error(
+        data.Note || data.Information
+          ? "Alpha Vantage quota reached (free tier ~25 calls/day)"
+          : "Alpha Vantage returned no data",
+      );
+    }
+    const cutoff = Date.now() - rangeDays(range) * 86_400_000;
+    const bars: Quote["bars"] = Object.entries(series)
+      .map(([date, row]) => ({
+        t: Date.parse(`${date}T00:00:00Z`),
+        o: Number(row["1. open"]), h: Number(row["2. high"]),
+        l: Number(row["3. low"]), c: Number(row["4. close"]),
+        v: Number(row["5. volume"] ?? 0),
+      }))
+      .filter((b) => Number.isFinite(b.c) && b.c > 0 && b.t >= cutoff)
+      .sort((a, b) => a.t - b.t);
+    if (!bars.length) throw new Error("Alpha Vantage returned no bars");
+    const price = bars[bars.length - 1].c;
+    const prev = bars[bars.length - 2]?.c;
+    const source = avSymbol.endsWith(".BSE") ? "Alpha Vantage (BSE listing)" : "Alpha Vantage";
+    return providerQuote(
+      symbol, source, price,
+      prev ? ((price - prev) / prev) * 100 : null,
+      bars[bars.length - 1].t / 1000, bars,
+    );
+  });
+}
+
 export interface ProviderKeys { finnhub?: string | null; alphaVantage?: string | null; mode?: string; }
 
-/** Quote with provider chain: configured key provider first, Yahoo fallback. */
+/**
+ * Quote with provider chain. Yahoo is the base (history + score); a
+ * configured key provider refreshes the current price on top. If Yahoo
+ * fails entirely and a key is configured, the key provider serves the
+ * whole quote instead (Finnhub for international symbols, then Alpha
+ * Vantage for any symbol) so cloud-IP blocking does not blank prices.
+ * With no key (or mode "yahoo") a Yahoo failure still throws honestly.
+ */
 export async function getQuote(symbol: string, keys: ProviderKeys = {}, range = "6mo"): Promise<Quote> {
-  const base = await yahooQuote(symbol, range); // history + score always from Yahoo
+  let base: Quote;
+  try {
+    base = await yahooQuote(symbol, range);
+  } catch (yahooError) {
+    if (keys.mode === "yahoo" || (!keys.finnhub && !keys.alphaVantage)) throw yahooError;
+    const failures: string[] = [];
+    if (keys.finnhub && marketOf(symbol) === "INTL") {
+      try { return await finnhubQuote(symbol, keys.finnhub, range); }
+      catch (e) { failures.push(`Finnhub: ${(e as Error).message}`); }
+    }
+    if (keys.alphaVantage) {
+      try { return await alphaVantageQuote(symbol, keys.alphaVantage, range); }
+      catch (e) { failures.push(`Alpha Vantage: ${(e as Error).message}`); }
+    }
+    throw new Error(
+      `no quote for ${symbol}: Yahoo failed (${(yahooError as Error).message})` +
+      (failures.length ? `; fallback failed (${failures.join("; ")})` : "; no fallback provider for this symbol"),
+    );
+  }
   const tryProvider = async (name: string, fn: () => Promise<number>) => {
     try {
       const price = await fn();
@@ -208,12 +385,14 @@ export async function getQuote(symbol: string, keys: ProviderKeys = {}, range = 
       if (q) return q;
     }
     if (keys.alphaVantage) {
-      const q = await tryProvider("Alpha Vantage", () => alphaVantagePrice(symbol, keys.alphaVantage!));
+      const label = /\.(NS|BO)$/i.test(symbol) ? "Alpha Vantage (BSE listing)" : "Alpha Vantage";
+      const q = await tryProvider(label, () => alphaVantagePrice(symbol, keys.alphaVantage!));
       if (q) return q;
     }
   }
   return base;
 }
+
 
 export async function searchStocks(query: string) {
   const url = `https://query2.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(query)}&quotesCount=12&newsCount=0`;

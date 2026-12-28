@@ -168,16 +168,22 @@ the stock is shown as unavailable rather than with a made-up number.
 
 Optionally, in **Compare → Data source (owner only)** you can save:
 
-- **Finnhub API key** — used to refresh the *current price* of
-  international (US) stocks.
-- **Alpha Vantage API key** — used to refresh the *current price* of any
-  stock.
+- **Finnhub API key** — refreshes the *current price* of international
+  (US) stocks, and becomes the fallback source for the whole quote if
+  Yahoo is unreachable (history may be unavailable on free plans; the row
+  is then labelled "price only, history unavailable" and shows no trend
+  score rather than a made-up one).
+- **Alpha Vantage API key** — refreshes the *current price* of any stock,
+  and likewise becomes the fallback source (with ~100 sessions of daily
+  history) if Yahoo is unreachable. Indian symbols resolve to their BSE
+  listing and are labelled as such. Free tier is only ~25 calls/day, so
+  fallback quotes are cached for 15 minutes.
 
 Keys are encrypted server-side (AES-256-GCM), are write-only (only the last
 4 characters are ever shown back, masked), and can also be supplied via
-`FINNHUB_API_KEY` / `ALPHA_VANTAGE_API_KEY` environment variables. History,
-charts and trend scores always come from Yahoo — see Troubleshooting for why
-that matters on cloud hosts.
+`FINNHUB_API_KEY` / `ALPHA_VANTAGE_API_KEY` environment variables. Normally
+history, charts and trend scores come from Yahoo; a saved key is what keeps
+prices visible when Yahoo blocks your host — see Troubleshooting.
 
 ---
 
@@ -295,15 +301,19 @@ IPs or prohibit redistribution.
 ## FAQ / troubleshooting
 
 **Prices are blank / stocks show as unavailable.**
-The app never invents prices. History, charts and scores always come from
-Yahoo Finance's public endpoints, and Yahoo frequently throttles or blocks
-cloud/datacenter IPs (including Render's). When that happens, quotes fail
-and rows disappear or show unavailable. Saving a Finnhub or Alpha Vantage
-key refreshes the *current price* from that provider, but it does not
-replace the Yahoo history fetch — so if Yahoo is fully blocked from your
-host, a key alone will not restore prices. Durable fixes: run the app from
-a non-blocked network, or move to a licensed market-data provider (see
-architecture doc, "Known limitations and risks").
+The app never invents prices. Normally quotes and history come from Yahoo
+Finance's public endpoints, and Yahoo frequently throttles or blocks
+cloud/datacenter IPs (including Render's). Fix: save a free
+[Finnhub](https://finnhub.io/register) key (international stocks) and/or an
+Alpha Vantage key (any stock; Indian symbols use their BSE listing) in
+**Compare → Data source (owner only)**. When Yahoo fails, the app falls
+back to the key provider for the whole quote, labelled with that source —
+Finnhub free plans may give price only ("price only, history unavailable",
+no trend score), Alpha Vantage gives daily history but only ~25 calls/day
+on the free tier. Without any key, a Yahoo block still means unavailable
+rows; search also remains Yahoo-based. For a public/commercial launch, use
+a licensed market-data provider (see architecture doc, "Known limitations
+and risks").
 
 **First load takes ~1 minute / "Application loading".**
 Render free tier sleeps after ~15 minutes idle. The first request wakes the
